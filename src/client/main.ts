@@ -161,7 +161,7 @@ function renderAuthGate(): string {
     return `
       <div class="min-h-screen bg-[#0f131c] text-[#dfe2ee] flex items-center justify-center p-6">
         <div class="w-full max-w-md bg-[#181c24] border border-[#5c3f40] rounded-lg p-7 text-center space-y-3">
-          <div class="w-10 h-10 mx-auto rounded bg-[#e11d48] text-[#fffaf9] border border-[#5c3f40] flex items-center justify-center">${icon('shield', 'w-5 h-5')}</div>
+          <img src="/logo.webp" alt="DaemonDeck logo" class="w-12 h-12 mx-auto rounded-lg object-cover shrink-0" />
           <div class="font-semibold text-base text-[#dfe2ee]">DaemonDeck Control Plane</div>
           <p class="text-xs font-mono text-[#ac8889]">Checking FreeBSD admin session...</p>
         </div>
@@ -175,7 +175,7 @@ function renderAuthGate(): string {
     <div class="min-h-screen bg-[#0f131c] text-[#dfe2ee] flex items-center justify-center p-6">
       <div class="w-full max-w-md bg-[#181c24] border border-[#5c3f40] rounded-lg shadow-2xl overflow-hidden">
         <div class="px-6 py-5 bg-[#0a0e16] border-b border-[#5c3f40] flex items-center gap-3">
-          <span class="w-9 h-9 rounded bg-[#e11d48] text-[#fffaf9] border border-[#5c3f40] flex items-center justify-center shrink-0">${icon('shield', 'w-4 h-4')}</span>
+          <img src="/logo.webp" alt="DaemonDeck logo" class="w-10 h-10 rounded-lg object-cover shrink-0" />
           <div>
             <h1 class="text-base font-semibold text-[#dfe2ee] leading-tight">DaemonDeck Control Plane</h1>
             <p class="text-xs font-mono text-[#e5bdbe] mt-0.5">${isSetup ? 'First-Run Admin Setup' : 'Operator Sign-In'}</p>
@@ -286,7 +286,7 @@ function renderShell(): string {
       }">
         <div class="px-4 h-15 border-b border-[#5c3f40] flex items-center justify-between gap-2">
           <div class="flex items-center gap-2.5 min-w-0">
-            <span class="w-8 h-8 rounded bg-[#e11d48] text-[#fffaf9] border border-[#5c3f40] flex items-center justify-center shrink-0">${icon('terminal', 'w-4 h-4')}</span>
+            <img src="/logo.webp" alt="DaemonDeck logo" class="w-9 h-9 rounded-lg object-cover shrink-0" />
             <div class="min-w-0">
               <div class="font-bold text-sm tracking-wide text-[#dfe2ee] leading-none">DaemonDeck</div>
               <div class="font-mono text-[10px] text-[#e5bdbe] mt-1 flex items-center gap-1.5 whitespace-nowrap">
