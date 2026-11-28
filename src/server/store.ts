@@ -1,0 +1,2871 @@
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
+import crypto from 'crypto';
+import { execFileSync } from 'child_process';
+import type {
+  ArtifactFileEntry,
+  BackendState,
+  BaseTemplate,
+  CatalogApp,
+  ComposeStack,
+  EnvironmentNode,
+  HostDaemon,
+  HostSettings,
+  JailRecord,
+  PfRule,
+  ProxyDomain,
+  SyslogEntry,
+  TerminalSession,
+  TranspileResult,
+  TranspilerMode,
+  TranspilerPreset,
+  VnetBridge,
+  ZfsDataset,
+} from '../types/freebsd';
+import {
+  detectSourceMode,
+  parseCidrMask,
+  sanitizeHostname,
+  sanitizeJailId,
+  transpileComposeYaml,
+  transpileDockerfile,
+  transpileDockerfileYaml,
+} from '../engine/transpiler';
+import { executeBsdCommand } from '../engine/terminalSim';
+import {
+  atomicWriteFileSync,
+  isValidAuthUser,
+  isValidCidr,
+  isValidDomainName,
+  isValidEnvKey,
+  isValidIfaceName,
+  isValidIpv4,
+  isValidPfAction,
+  isValidPfAddr,
+  isValidPfDirection,
+  isValidPfPort,
+  isValidPfProto,
+  isValidPort,
+  isValidReleaseName,
+  isValidZfsDatasetName,
+  isValidZpoolName,
+  sanitizeFilename,
+  sanitizeSingleLine,
+  shellDoubleQuoteEscape,
+} from './security';
+
+export const TRANSPILER_PRESETS: TranspilerPreset[] = [
+  {
+    id: 'node-api-dockerfile',
+    label: 'Node.js 20 API (Alpine Dockerfile)',
+    mode: 'dockerfile',
+    defaultJailName: 'web-api-node',
+    description: 'Translates Alpine Node.js microservice into a native FreeBSD VNET Jail + rc.d daemon(8).',
+    content: `FROM alpine:3.19
+LABEL maintainer="sre@datacenter.internal"
+RUN apk add --no-cache nodejs npm postgresql-client
+WORKDIR /app
+COPY package*.json ./
+EXPOSE 8080/tcp
+CMD ["npm", "run", "start:prod"]`,
+  },
+  {
+    id: 'fintech-compose',
+    label: 'Multi-Tier Segmented Stack (Compose YAML)',
+    mode: 'compose',
+    stackName: 'fintech-core',
+    description: '3 services across 2 isolated VNET bridges (public_edge + internal-only data_tier) with ZFS datasets.',
+    content: `name: fintech-core
+services:
+  edge-api:
+    image: node:20-alpine
+    restart: always
+    ports:
+      - "8080:8080/tcp"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://ledger@10.240.10.14:5432/ledger
+    volumes:
+      - ./config/api.yaml:/etc/app/api.yaml:ro
+      - api_uploads:/var/data/uploads
+    networks:
+      - public_edge
+      - data_tier
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+
+  ledger-db:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: ledger
+      POSTGRES_USER: ledger
+    volumes:
+      - pg_ledger_data:/var/lib/postgresql/data
+    networks:
+      - data_tier
+    deploy:
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+
+  session-redis:
+    image: redis:7.2-bookworm
+    restart: unless-stopped
+    volumes:
+      - redis_aof:/data
+    networks:
+      - data_tier
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2G
+
+networks:
+  public_edge:
+    driver: bridge
+  data_tier:
+    internal: true
+
+volumes:
+  api_uploads:
+  pg_ledger_data:
+  redis_aof:`,
+  },
+  {
+    id: 'commerce-dockerfile-yaml',
+    label: 'Full-Stack App (docker-file.yaml)',
+    mode: 'dockerfile-yaml',
+    stackName: 'commerce-stack',
+    description: 'Dockerfile-in-YAML stack with multi-stage build, packages, RUN/COPY, and isolated VNET bridges ready to launch.',
+    content: `name: commerce-stack
+services:
+  storefront-api:
+    stages:
+      - name: builder
+        from: node:20-alpine
+        workdir: /build
+        copy:
+          - package*.json ./
+          - . .
+        run:
+          - npm ci
+          - npm run build
+      - name: runtime
+        from: node:20-alpine
+        workdir: /app
+        packages:
+          - curl
+          - postgresql-client
+        copy:
+          - fromStage: builder
+            src: /build/dist
+            dest: ./dist
+          - package*.json ./
+        run:
+          - npm ci --omit=dev
+        user: node
+        stopsignal: SIGTERM
+        healthcheck:
+          cmd: curl -fsS http://127.0.0.1:8080/health || exit 1
+          interval: 30s
+          timeout: 5s
+          retries: 3
+        cmd: ["node", "dist/server.js"]
+    restart: always
+    ports:
+      - "8085:8080/tcp"
+    env:
+      NODE_ENV: production
+      DATABASE_URL: postgres://commerce@commerce-db:5432/commerce
+      REDIS_URL: redis://commerce-cache:6379
+    networks:
+      - public_edge
+      - data_tier
+    depends_on:
+      - commerce-db
+      - commerce-cache
+    resources:
+      limits:
+        cpus: "2.0"
+        memory: 2G
+
+  commerce-db:
+    from: postgres:16-alpine
+    restart: always
+    env:
+      POSTGRES_DB: commerce
+      POSTGRES_USER: commerce
+    volumes:
+      - commerce_pgdata:/var/lib/postgresql/data
+    networks:
+      - data_tier
+    resources:
+      limits:
+        cpus: "2.0"
+        memory: 4G
+
+  commerce-cache:
+    from: redis:7.2-alpine
+    restart: unless-stopped
+    volumes:
+      - commerce_redis:/data
+    networks:
+      - data_tier
+    resources:
+      limits:
+        cpus: "1.0"
+        memory: 1G
+
+networks:
+  public_edge:
+    driver: bridge
+  data_tier:
+    internal: true
+
+volumes:
+  commerce_pgdata:
+  commerce_redis:`,
+  },
+  {
+    id: 'debian-linuxulator-dockerfile',
+    label: 'Python ML Worker (Debian Linuxulator ABI)',
+    mode: 'dockerfile',
+    description: 'Detects glibc Debian base image and provisions Linuxulator 64-bit ABI + linprocfs/linsysfs.',
+    content: `FROM python:3.12-bookworm
+RUN apt-get update && apt-get install -y curl openssl
+WORKDIR /srv/worker
+COPY requirements.txt ./
+EXPOSE 9000/tcp
+CMD ["python3", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "9000"]`,
+  },
+];
+
+function makeBootstrapJail(params: {
+  jid: number;
+  name: string;
+  ip: string;
+  epairNum: number;
+  bridge: string;
+  networkName: string;
+  subnet: string;
+  gateway: string;
+  internalOnly: boolean;
+  originImage: string;
+  sourceType: 'dockerfile' | 'compose' | 'bastille';
+  stackName?: string;
+  cpuPct: number;
+  cpuLimitPct: number;
+  memUsedMb: number;
+  memLimitMb: number;
+  baseTemplate: string;
+  linuxulator: boolean;
+  state: 'Running' | 'Paused' | 'Stopped';
+  cmd: string;
+  ports: { hostIp?: string; hostPort: number; jailPort: number; protocol: 'tcp' | 'udp' }[];
+  volumes: { source: string; target: string; zfsDataset: string; mode: 'rw' | 'ro'; kind: 'volume' | 'bind' }[];
+  bindMode?: 'local' | 'vnet' | 'all';
+  bindAddress?: string;
+  portAuthEnabled?: boolean;
+  portAuthUser?: string;
+}): JailRecord {
+  const safeId = params.name.replace(/-/g, '_');
+  const rcServiceName = `${safeId}_svc`;
+  const hostname = `${params.name}.datacenter.internal`;
+  const vnet = [
+    {
+      networkName: params.networkName,
+      bridge: params.bridge,
+      epairHost: `epair${params.epairNum}a`,
+      epairJail: `epair${params.epairNum}b`,
+      ip: params.ip,
+      subnet: params.subnet,
+      gateway: params.gateway,
+      internalOnly: params.internalOnly,
+    },
+  ];
+  const jailConf = `# Bastille / jail.conf mapped automatically
+${safeId} {
+  host.hostname = "${hostname}";
+  path = "/zroot/jails/${params.name}/root";
+  vnet = "new";
+  vnet.interface = "epair${params.epairNum}b";
+  mount.fstab = "/etc/fstab.${safeId}";
+  mount.devfs;
+  devfs_ruleset = 5;
+  enforce_statfs = 2;
+  exec.start = "/bin/sh /etc/rc";
+  rctl.pcpu = "${params.cpuLimitPct}%";
+  rctl.memoryuse = "${params.memLimitMb}M";
+}`;
+  const rcScript = `#!/bin/sh
+# PROVIDE: ${rcServiceName}
+# REQUIRE: NETWORKING LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="${rcServiceName}"
+rcvar="${rcServiceName}_enable"
+pidfile="/var/run/\${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-f -r -R 3 -P \${pidfile} -o /var/log/\${name}.log -- ${params.cmd}"
+
+load_rc_config \$name
+: \${${rcServiceName}_enable:="YES"}
+run_rc_command "\$1"`;
+  const fstabConf =
+    `# /etc/fstab.${safeId} — ZFS + nullfs Storage Separation\n` +
+    (params.volumes.length > 0
+      ? params.volumes
+          .map((v) => `${v.source}\t/zroot/jails/${params.name}/root${v.target}\tnullfs\t${v.mode}\t0\t0`)
+          .join('\n')
+      : `# No additional nullfs volumes mounted`);
+
+  return {
+    jid: params.jid,
+    name: params.name,
+    hostname,
+    state: params.state,
+    originImage: params.originImage,
+    sourceType: params.sourceType,
+    stackName: params.stackName,
+    cpuPct: params.cpuPct,
+    cpuLimitPct: params.cpuLimitPct,
+    memUsedMb: params.memUsedMb,
+    memLimitMb: params.memLimitMb,
+    baseTemplate: params.baseTemplate,
+    linuxulator: params.linuxulator,
+    readOnlyRoot: false,
+    restartPolicy: 'always',
+    user: 'appuser',
+    workdir: '/app',
+    cmd: params.cmd,
+    env: { NODE_ENV: 'production', TZ: 'UTC' },
+    vnet,
+    volumes: params.volumes,
+    ports: params.ports.map((p) => ({
+      hostIp: p.hostIp || '0.0.0.0',
+      hostPort: p.hostPort,
+      jailPort: p.jailPort,
+      protocol: p.protocol,
+    })),
+    rcServiceName,
+    rcScript,
+    jailConf,
+    fstabConf,
+    pfRules: params.ports.map(
+      (p) => `rdr pass on $ext_if proto ${p.protocol} from any to ($ext_if) port ${p.hostPort} -> ${params.ip} port ${p.jailPort}`
+    ),
+    zfsDataset: `zroot/jails/${params.name}`,
+    snapshots: [
+      {
+        id: `snap-${params.jid}-base`,
+        name: `zroot/jails/${params.name}@2026-11-22-baseline`,
+        dataset: `zroot/jails/${params.name}`,
+        createdAt: '2026-11-22 04:00:00 UTC',
+        sizeMb: 42,
+      },
+    ],
+    logs: [],
+    createdAt: '2026-11-21 09:00:00 UTC',
+    bindMode: params.bindMode || (params.ports.length > 0 ? 'all' : 'vnet'),
+    bindAddress: params.bindAddress || (params.ports.length > 0 ? '0.0.0.0' : params.ip),
+    portAuthEnabled: Boolean(params.portAuthEnabled),
+    portAuthUser: params.portAuthUser,
+  };
+}
+
+const INITIAL_JAILS: JailRecord[] = [
+  makeBootstrapJail({
+    jid: 101,
+    name: 'web-api-node',
+    ip: '10.240.0.12',
+    epairNum: 101,
+    bridge: 'bridge0',
+    networkName: 'default_vnet',
+    subnet: '10.240.0.0/24',
+    gateway: '10.240.0.1',
+    internalOnly: false,
+    originImage: 'node:20-alpine',
+    sourceType: 'dockerfile',
+    cpuPct: 14.2,
+    cpuLimitPct: 200,
+    memUsedMb: 1208,
+    memLimitMb: 4096,
+    baseTemplate: '14.1-RELEASE-base',
+    linuxulator: false,
+    state: 'Running',
+    cmd: '/usr/local/bin/node /app/dist/server.js',
+    ports: [{ hostPort: 8080, jailPort: 8080, protocol: 'tcp' }],
+    volumes: [{ source: '/zroot/volumes/web_api_data', target: '/app/data', zfsDataset: 'zroot/volumes/web_api_data', mode: 'rw', kind: 'volume' }],
+    bindMode: 'all',
+    bindAddress: '0.0.0.0',
+  }),
+  makeBootstrapJail({
+    jid: 104,
+    name: 'redis-cache',
+    ip: '10.240.10.18',
+    epairNum: 104,
+    bridge: 'bridge1',
+    networkName: 'data_tier',
+    subnet: '10.240.10.0/24',
+    gateway: '10.240.10.1',
+    internalOnly: true,
+    originImage: 'redis:7.2-bookworm',
+    sourceType: 'dockerfile',
+    cpuPct: 2.4,
+    cpuLimitPct: 100,
+    memUsedMb: 512,
+    memLimitMb: 2048,
+    baseTemplate: 'linuxulator-c7',
+    linuxulator: true,
+    state: 'Running',
+    cmd: '/usr/local/bin/redis-server /usr/local/etc/redis.conf',
+    ports: [],
+    volumes: [{ source: '/zroot/volumes/redis_aof', target: '/data', zfsDataset: 'zroot/volumes/redis_aof', mode: 'rw', kind: 'volume' }],
+    bindMode: 'vnet',
+    bindAddress: '10.240.10.18',
+  }),
+  makeBootstrapJail({
+    jid: 108,
+    name: 'go-worker-indexer',
+    ip: '10.240.10.22',
+    epairNum: 108,
+    bridge: 'bridge1',
+    networkName: 'data_tier',
+    subnet: '10.240.10.0/24',
+    gateway: '10.240.10.1',
+    internalOnly: true,
+    originImage: 'golang:1.22-scratch',
+    sourceType: 'dockerfile',
+    cpuPct: 38.9,
+    cpuLimitPct: 400,
+    memUsedMb: 2468,
+    memLimitMb: 8192,
+    baseTemplate: '14.1-RELEASE-base',
+    linuxulator: false,
+    state: 'Running',
+    cmd: '/app/indexer --workers=4',
+    ports: [],
+    volumes: [{ source: '/zroot/volumes/indexer_spool', target: '/var/spool', zfsDataset: 'zroot/volumes/indexer_spool', mode: 'rw', kind: 'volume' }],
+    bindMode: 'vnet',
+    bindAddress: '10.240.10.22',
+  }),
+  makeBootstrapJail({
+    jid: 110,
+    name: 'grafana-telemetry',
+    ip: '10.240.0.30',
+    epairNum: 110,
+    bridge: 'bridge0',
+    networkName: 'default_vnet',
+    subnet: '10.240.0.0/24',
+    gateway: '10.240.0.1',
+    internalOnly: false,
+    originImage: 'grafana/grafana:10.4',
+    sourceType: 'dockerfile',
+    cpuPct: 0.0,
+    cpuLimitPct: 100,
+    memUsedMb: 0,
+    memLimitMb: 1024,
+    baseTemplate: '14.1-RELEASE-base',
+    linuxulator: false,
+    state: 'Paused',
+    cmd: '/usr/local/bin/grafana server',
+    ports: [{ hostIp: '127.0.0.1', hostPort: 3000, jailPort: 3000, protocol: 'tcp' }],
+    volumes: [{ source: '/zroot/volumes/grafana_data', target: '/var/lib/grafana', zfsDataset: 'zroot/volumes/grafana_data', mode: 'rw', kind: 'volume' }],
+    bindMode: 'local',
+    bindAddress: '127.0.0.1',
+    portAuthEnabled: true,
+    portAuthUser: 'ops',
+  }),
+  makeBootstrapJail({
+    jid: 112,
+    name: 'pg-ledger-db',
+    ip: '10.240.10.14',
+    epairNum: 112,
+    bridge: 'bridge1',
+    networkName: 'data_tier',
+    subnet: '10.240.10.0/24',
+    gateway: '10.240.10.1',
+    internalOnly: true,
+    originImage: 'postgres:16-alpine',
+    sourceType: 'compose',
+    stackName: 'edge-ingress',
+    cpuPct: 9.6,
+    cpuLimitPct: 400,
+    memUsedMb: 3072,
+    memLimitMb: 8192,
+    baseTemplate: '14.1-RELEASE-base',
+    linuxulator: false,
+    state: 'Running',
+    cmd: '/usr/local/bin/postgres -D /var/db/postgres/data16',
+    ports: [],
+    volumes: [{ source: '/zroot/volumes/pg_ledger_data', target: '/var/lib/postgresql/data', zfsDataset: 'zroot/volumes/pg_ledger_data', mode: 'rw', kind: 'volume' }],
+    bindMode: 'vnet',
+    bindAddress: '10.240.10.14',
+  }),
+  makeBootstrapJail({
+    jid: 115,
+    name: 'caddy-edge-proxy',
+    ip: '10.240.20.10',
+    epairNum: 115,
+    bridge: 'bridge2',
+    networkName: 'dmz_ingress',
+    subnet: '10.240.20.0/24',
+    gateway: '10.240.20.1',
+    internalOnly: false,
+    originImage: 'caddy:2.7-alpine',
+    sourceType: 'compose',
+    stackName: 'edge-ingress',
+    cpuPct: 3.1,
+    cpuLimitPct: 100,
+    memUsedMb: 284,
+    memLimitMb: 1024,
+    baseTemplate: '14.1-RELEASE-base',
+    linuxulator: false,
+    state: 'Running',
+    cmd: '/usr/local/bin/caddy run --config /etc/caddy/Caddyfile',
+    ports: [{ hostPort: 443, jailPort: 443, protocol: 'tcp' }],
+    volumes: [{ source: '/zroot/volumes/caddy_certs', target: '/data/caddy', zfsDataset: 'zroot/volumes/caddy_certs', mode: 'rw', kind: 'volume' }],
+    bindMode: 'all',
+    bindAddress: '0.0.0.0',
+  }),
+];
+
+const INITIAL_DOMAINS: ProxyDomain[] = [
+  {
+    id: 'dom-api',
+    domain: 'api.datacenter.internal',
+    targetJailJid: 101,
+    targetJailName: 'web-api-node',
+    upstreamIp: '10.240.0.12',
+    upstreamPort: 8080,
+    ssl: true,
+    forceHttps: true,
+    http2: true,
+    websockets: true,
+    basicAuthEnabled: false,
+    enabled: true,
+    createdAt: '2026-11-21 09:15:00 UTC',
+  },
+  {
+    id: 'dom-edge',
+    domain: 'edge.datacenter.internal',
+    targetJailJid: 115,
+    targetJailName: 'caddy-edge-proxy',
+    upstreamIp: '10.240.20.10',
+    upstreamPort: 443,
+    ssl: true,
+    forceHttps: true,
+    http2: true,
+    websockets: true,
+    basicAuthEnabled: false,
+    enabled: true,
+    createdAt: '2026-11-22 11:04:12 UTC',
+  },
+  {
+    id: 'dom-metrics',
+    domain: 'metrics.datacenter.internal',
+    targetJailJid: 110,
+    targetJailName: 'grafana-telemetry',
+    upstreamIp: '10.240.0.30',
+    upstreamPort: 3000,
+    ssl: true,
+    forceHttps: true,
+    http2: true,
+    websockets: true,
+    basicAuthEnabled: true,
+    basicAuthUser: 'ops',
+    enabled: true,
+    createdAt: '2026-11-23 16:40:00 UTC',
+  },
+];
+
+const INITIAL_VNET_BRIDGES: VnetBridge[] = [
+  { id: 'vnet-bridge0', name: 'default_vnet', bridgeIface: 'bridge0', subnet: '10.240.0.0/24', gateway: '10.240.0.1', internalOnly: false, driver: 'vnet-bridge', mtu: 1500 },
+  { id: 'vnet-bridge1', name: 'data_tier', bridgeIface: 'bridge1', subnet: '10.240.10.0/24', gateway: '10.240.10.1', internalOnly: true, driver: 'vnet-internal', mtu: 1500 },
+  { id: 'vnet-bridge2', name: 'dmz_ingress', bridgeIface: 'bridge2', subnet: '10.240.20.0/24', gateway: '10.240.20.1', internalOnly: false, driver: 'vnet-bridge', mtu: 1500 },
+];
+
+const INITIAL_ZFS_DATASETS: ZfsDataset[] = [
+  { name: 'zroot/jails', mountpoint: '/zroot/jails', usedGb: 18.4, quotaGb: 250, compression: 'lz4', recordsize: '128k', ownerJail: 'bastille-root' },
+  { name: 'zroot/volumes/pg_ledger_data', mountpoint: '/zroot/volumes/pg_ledger_data', usedGb: 412.6, quotaGb: 800, compression: 'zstd', recordsize: '16k', ownerJail: 'pg-ledger-db' },
+  { name: 'zroot/volumes/web_api_data', mountpoint: '/zroot/volumes/web_api_data', usedGb: 24.8, quotaGb: 100, compression: 'lz4', recordsize: '128k', ownerJail: 'web-api-node' },
+  { name: 'zroot/volumes/indexer_spool', mountpoint: '/zroot/volumes/indexer_spool', usedGb: 146.2, quotaGb: 400, compression: 'zstd', recordsize: '64k', ownerJail: 'go-worker-indexer' },
+  { name: 'zroot/volumes/redis_aof', mountpoint: '/zroot/volumes/redis_aof', usedGb: 3.1, quotaGb: 20, compression: 'lz4', recordsize: '32k', ownerJail: 'redis-cache' },
+];
+
+const INITIAL_PF_RULES: PfRule[] = [
+  { id: 'pf-1', order: 1, action: 'nat', direction: 'nat', iface: 'igb0', proto: 'any', src: '10.240.0.0/24', dst: 'any', port: '*', comment: 'Outbound NAT for default_vnet jails', enabled: true, hits: 482910 },
+  { id: 'pf-2', order: 2, action: 'rdr pass', direction: 'rdr', iface: 'igb0', proto: 'tcp', src: 'any', dst: '10.240.0.12', port: '8080', comment: 'web-api-node HTTP ingress', enabled: true, hits: 192440 },
+  { id: 'pf-3', order: 3, action: 'rdr pass', direction: 'rdr', iface: 'igb0', proto: 'tcp', src: 'any', dst: '10.240.20.10', port: '443', comment: 'caddy-edge-proxy TLS ingress', enabled: true, hits: 904215 },
+  { id: 'pf-4', order: 4, action: 'block', direction: 'out', iface: 'bridge1', proto: 'any', src: '10.240.10.0/24', dst: '!10.240.10.0/24', port: '*', comment: 'Internal-only VNET isolation for data_tier', enabled: true, hits: 142 },
+  { id: 'pf-5', order: 5, action: 'pass', direction: 'in', iface: 'bridge0', proto: 'tcp', src: '10.240.0.12', dst: '10.240.10.14', port: '5432', comment: 'Allow web-api-node -> pg-ledger-db', enabled: true, hits: 641200 },
+  { id: 'pf-6', order: 6, action: 'block', direction: 'in', iface: 'igb0', proto: 'any', src: 'any', dst: 'any', port: '*', comment: 'Default deny unsolicited WAN ingress', enabled: true, hits: 31809 },
+];
+
+const INITIAL_STACKS: ComposeStack[] = [
+  {
+    id: 'stack-edge-ingress',
+    name: 'edge-ingress',
+    rawYaml: TRANSPILER_PRESETS[1].content,
+    networks: ['dmz_ingress', 'data_tier'],
+    volumes: ['caddy_certs', 'pg_ledger_data'],
+    serviceNames: ['caddy-edge-proxy', 'pg-ledger-db'],
+    jailJids: [115, 112],
+    createdAt: '2026-11-21 09:00:00 UTC',
+    status: 'Active',
+  },
+];
+
+const INITIAL_DAEMONS: HostDaemon[] = [
+  { id: 'nginx', category: 'web', name: 'nginx', version: '1.26.1', status: 'active', summary: '12 vhosts · HTTP/3 QUIC · TLS 1.3', metricLeft: '12 vhosts', metricRight: 'TLS 1.3', portLabel: '80, 443', actions: ['reload', 'test'] },
+  { id: 'caddy', category: 'web', name: 'caddy', version: '2.7.6', status: 'active', summary: 'Auto-TLS reverse proxy for Jails', metricLeft: 'ACME OK', metricRight: ':443', portLabel: '443', actions: ['reload'] },
+  { id: 'apache24', category: 'web', name: 'apache24', version: '2.4.58', status: 'active', summary: '3 legacy internal PHP vhosts', metricLeft: '3 vhosts', metricRight: ':8081', portLabel: '8081', actions: ['graceful'] },
+  { id: 'postgresql', category: 'database', name: 'PostgreSQL', version: '16.2', status: 'active', summary: '4 DBs (prod, staging, auth, logs)', metricLeft: '142 active conns', metricRight: 'Port 5432', tuningNote: 'ZFS recordsize=16k · shared_buffers=8GB', portLabel: '5432', actions: ['reload', 'restart'] },
+  { id: 'mariadb', category: 'database', name: 'MariaDB', version: '10.11.7', status: 'active', summary: '8 buffer pools · InnoDB', metricLeft: '28 active conns', metricRight: 'Port 3306', tuningNote: 'innodb_doublewrite=0 (ZFS safe)', portLabel: '3306', actions: ['reload', 'restart'] },
+  { id: 'postfix', category: 'protocol', name: 'Postfix + Dovecot + OpenDKIM', version: '3.9', status: 'active', summary: '8,421 msgs processed today · 0 in defer queue', metricLeft: 'SPF / DKIM Passing', metricRight: '25, 587, 993', portLabel: '25, 587, 993', actions: ['reload'] },
+  { id: 'proftpd', category: 'protocol', name: 'ProFTPD & OpenSSH SFTP Chroot', version: '1.3.8', status: 'active', summary: 'Isolated to /zroot/data/ftproot', metricLeft: '4 Transfers', metricRight: '42 MB/s', portLabel: '22, 21', actions: ['restart'] },
+];
+
+const INITIAL_SYSLOGS: SyslogEntry[] = [
+  { id: 'log-1', timestamp: '15:42:01.12', level: 'INFO', category: 'JAILS', message: 'kernel: [bastille] jail "web-api-node" (JID 101) VNET epair101b linked to bridge0 with mtu 1500' },
+  { id: 'log-2', timestamp: '15:42:01.88', level: 'NOTICE', category: 'DAEMONS', message: 'nginx[84122]: 10.240.0.12 - "GET /health HTTP/2.0" 200 48 "DaemonDeck-Probe"' },
+  { id: 'log-3', timestamp: '15:41:48.04', level: 'PF BLOCK', category: 'PF LOG', message: 'pf: rule 42/0(match): block in on igb0: 198.51.100.84.44192 > 192.0.2.1.22: Flags [S]' },
+  { id: 'log-4', timestamp: '15:38:59.01', level: 'ZFS SCRUB', category: 'DAEMONS', message: 'zfs: pool \'zroot\' scrub finished with 0 errors. scrub time: 00:14:22, verified 4.2TB' },
+];
+
+const INITIAL_SESSIONS: TerminalSession[] = [
+  { id: 'sess-1', user: 'root', group: 'wheel', tty: 'pts/0', fromIp: '10.0.4.12', command: 'tmux attach -t core', idle: '0s', tone: 'emerald' },
+  { id: 'sess-2', user: 'deploy', group: 'ci-bot', tty: 'pts/1', fromIp: '10.0.4.88', command: 'bastille build api', idle: '4m', tone: 'cyan' },
+];
+
+export const PORTAINER_APP_CATALOG: CatalogApp[] = [
+  {
+    id: 'cat-postgres-zfs',
+    title: 'PostgreSQL 16 (ZFS 16k Tuned)',
+    category: 'Database',
+    description:
+      'Isolated PostgreSQL 16 VNET Jail with internal-only bridge, ZFS recordsize=16k dataset, and rc.d daemon(8) supervision.',
+    mode: 'compose',
+    defaultStackName: 'postgres-prod',
+    originTag: 'postgres:16-alpine',
+    source: `name: postgres-prod
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: postgres
+    volumes:
+      - pg16_data:/var/lib/postgresql/data
+    networks:
+      - pg_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+networks:
+  pg_internal:
+    internal: true
+volumes:
+  pg16_data:`,
+  },
+  {
+    id: 'cat-fintech-stack',
+    title: 'Full-Stack Segmented App (API + Postgres + Redis)',
+    category: 'Web & Proxy',
+    description:
+      'Multi-tier Docker Compose stack translated into public_edge NAT bridge + data_tier internal-only PF-isolated bridge.',
+    mode: 'compose',
+    defaultStackName: 'fintech-core',
+    originTag: 'node:20 + pg16 + redis7',
+    source: TRANSPILER_PRESETS[1].content,
+  },
+  {
+    id: 'cat-nginx-proxy',
+    title: 'Nginx HTTP/3 Reverse Proxy Jail',
+    category: 'Web & Proxy',
+    description:
+      'Hardened Nginx VNET Jail with read-only config nullfs bind mount, PF port 80/443 rdr rules, and strict rctl bounds.',
+    mode: 'compose',
+    defaultStackName: 'nginx-edge',
+    originTag: 'nginx:1.26-alpine',
+    source: `name: nginx-edge
+services:
+  nginx-proxy:
+    image: nginx:1.26-alpine
+    restart: always
+    read_only: true
+    ports:
+      - "8088:80/tcp"
+      - "8444:443/tcp"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx_cache:/var/cache/nginx
+    tmpfs:
+      - /var/run
+    networks:
+      - edge_dmz
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+networks:
+  edge_dmz:
+    driver: bridge
+volumes:
+  nginx_cache:`,
+  },
+  {
+    id: 'cat-gitea-selfhost',
+    title: 'Gitea Git Forge + Isolated SQL Store',
+    category: 'DevOps',
+    description:
+      'Self-hosted Git server running in a FreeBSD VNET Jail with separate ZFS repository dataset and isolated backend DB.',
+    mode: 'compose',
+    defaultStackName: 'gitea-forge',
+    originTag: 'gitea/gitea:1.22',
+    source: `name: gitea-forge
+services:
+  gitea-web:
+    image: gitea/gitea:1.22
+    restart: always
+    depends_on:
+      - gitea-db
+    ports:
+      - "3005:3000/tcp"
+      - "2222:22/tcp"
+    volumes:
+      - gitea_repos:/data
+    networks:
+      - git_public
+      - git_db_net
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+  gitea-db:
+    image: postgres:16-alpine
+    restart: always
+    volumes:
+      - gitea_pgdata:/var/lib/postgresql/data
+    networks:
+      - git_db_net
+networks:
+  git_public:
+    driver: bridge
+  git_db_net:
+    internal: true
+volumes:
+  gitea_repos:
+  gitea_pgdata:`,
+  },
+  {
+    id: 'cat-observability',
+    title: 'Prometheus + Grafana Monitoring Stack',
+    category: 'Observability',
+    description:
+      'Isolated telemetry collector and dashboard pair with persistent ZFS TSDB volume and PF port forwarding.',
+    mode: 'compose',
+    defaultStackName: 'obs-stack',
+    originTag: 'prom + grafana:10.4',
+    source: `name: obs-stack
+services:
+  prometheus:
+    image: prom/prometheus:v2.52
+    restart: unless-stopped
+    volumes:
+      - prom_tsdb:/prometheus
+    networks:
+      - metrics_net
+  grafana:
+    image: grafana/grafana:10.4
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    ports:
+      - "3030:3000/tcp"
+    volumes:
+      - grafana_state:/var/lib/grafana
+    networks:
+      - metrics_net
+      - dashboard_pub
+networks:
+  dashboard_pub:
+    driver: bridge
+  metrics_net:
+    internal: true
+volumes:
+  prom_tsdb:
+  grafana_state:`,
+  },
+  {
+    id: 'cat-wireguard-gw',
+    title: 'WireGuard VNET Mesh Gateway',
+    category: 'Networking',
+    description:
+      'Dedicated UDP 51820 VNET gateway jail bridging remote operators into private FreeBSD bridge subnets.',
+    mode: 'compose',
+    defaultStackName: 'wg-gateway',
+    originTag: 'linuxserver/wireguard:latest',
+    source: `name: wg-gateway
+services:
+  wireguard:
+    image: alpine:3.19
+    restart: always
+    ports:
+      - "51820:51820/udp"
+    volumes:
+      - wg_config:/etc/wireguard
+    networks:
+      - wg_transit
+    command: ["/usr/local/bin/wg-quick", "up", "wg0"]
+networks:
+  wg_transit:
+    driver: bridge
+volumes:
+  wg_config:`,
+  },
+];
+
+const INITIAL_ENVIRONMENTS: EnvironmentNode[] = [
+  {
+    id: 'env-local-node01',
+    name: 'bsd-prod-node01',
+    hostname: 'bsd-prod-node01.datacenter.internal',
+    endpointUrl: 'unix:///var/run/bastille-agent.sock',
+    freebsdRelease: '14.1-RELEASE-p2',
+    arch: 'amd64',
+    zpool: 'zroot',
+    cpuModel: 'AMD EPYC 7402P',
+    cores: 8,
+    ramTotalGb: 32,
+    status: 'Online',
+    liveExec: os.platform() === 'freebsd' && process.env.FREEBSD_LIVE_EXEC === 'true',
+  },
+  {
+    id: 'env-edge-node02',
+    name: 'bsd-edge-fra02',
+    hostname: 'bsd-edge-fra02.datacenter.internal',
+    endpointUrl: 'ssh://root@10.0.4.22:22/bastille',
+    freebsdRelease: '14.2-RELEASE-p1',
+    arch: 'amd64',
+    zpool: 'ztank',
+    cpuModel: 'AMD EPYC 9124P',
+    cores: 16,
+    ramTotalGb: 64,
+    status: 'Online',
+    liveExec: false,
+  },
+];
+
+const INITIAL_TEMPLATES: BaseTemplate[] = [
+  {
+    id: 'tpl-141-base',
+    name: '14.1-RELEASE-base',
+    release: '14.1-RELEASE-p2',
+    kind: 'freebsd-release',
+    sizeMb: 318,
+    packages: ['ca_root_nss', 'pkg', 'bash', 'curl'],
+    createdAt: '2026-10-12 08:00:00 UTC',
+  },
+  {
+    id: 'tpl-linuxulator-c7',
+    name: 'linuxulator-c7',
+    release: 'CentOS/Debian 64-bit Linux ABI',
+    kind: 'linuxulator-abi',
+    sizeMb: 542,
+    packages: ['linux_base-rl9', 'linux-c7-devtools', 'ca_root_nss'],
+    createdAt: '2026-10-18 11:24:00 UTC',
+  },
+  {
+    id: 'tpl-node20-oci',
+    name: 'oci/node20-alpine-bsd',
+    release: '14.1-RELEASE-p2',
+    kind: 'oci-dockerfile',
+    sizeMb: 412,
+    packages: ['node20', 'npm-node20', 'postgresql16-client'],
+    createdAt: '2026-11-20 14:35:00 UTC',
+    sourceDockerfile: TRANSPILER_PRESETS[0].content,
+  },
+];
+
+function nowStamp(): string {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function isoUtc(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+export class DaemonDeckStore {
+  private dataDir: string;
+  private stateFile: string;
+  private auditLogFile: string;
+  private artifactsDir: string;
+  private state: BackendState;
+
+  constructor(dataDir?: string) {
+    this.dataDir = path.resolve(dataDir || process.env.DATA_DIR || './data');
+    this.stateFile = path.join(this.dataDir, 'state.json');
+    this.auditLogFile = path.join(this.dataDir, 'audit.log');
+    this.artifactsDir = path.join(this.dataDir, 'freebsd-artifacts');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.mkdirSync(this.artifactsDir, { recursive: true });
+
+    this.state = this.loadOrSeed();
+    this.materializeAllArtifacts();
+    this.persist();
+  }
+
+  private loadOrSeed(): BackendState {
+    if (fs.existsSync(this.stateFile)) {
+      try {
+        const raw = fs.readFileSync(this.stateFile, 'utf-8');
+        const parsed = JSON.parse(raw) as BackendState;
+        if (parsed && Array.isArray(parsed.jails) && Array.isArray(parsed.bridges)) {
+          // Seamless backfill for newly introduced Zen BSD fields
+          if (!Array.isArray(parsed.domains)) {
+            parsed.domains = INITIAL_DOMAINS;
+          }
+          parsed.jails = parsed.jails.map((j) => {
+            const firstPort = j.ports?.[0];
+            const firstIp = j.vnet?.[0]?.ip || '127.0.0.1';
+            const inferredMode: 'local' | 'vnet' | 'all' =
+              j.bindMode ||
+              (firstPort?.hostIp === '127.0.0.1'
+                ? 'local'
+                : firstPort
+                  ? 'all'
+                  : 'vnet');
+            const inferredAddr =
+              j.bindAddress ||
+              (inferredMode === 'local'
+                ? '127.0.0.1'
+                : inferredMode === 'all'
+                  ? '0.0.0.0'
+                  : firstIp);
+            return {
+              ...j,
+              bindMode: inferredMode,
+              bindAddress: inferredAddr,
+              portAuthEnabled: Boolean(j.portAuthEnabled),
+              portAuthUser: j.portAuthUser,
+            };
+          });
+          return parsed;
+        }
+      } catch {
+        // Re-seed if corrupted
+      }
+    }
+
+    const seededJails: JailRecord[] = INITIAL_JAILS.map((j) => ({
+      ...j,
+      logs: [
+        `[${j.createdAt}] [rc.subr] Starting jailed supervisor /usr/local/etc/rc.d/${j.rcServiceName}`,
+        `[${j.createdAt}] [daemon(8)] Supervised PID 1002 launched: ${j.cmd}`,
+        `[${j.createdAt}] [vnet] Attached ${j.vnet[0]?.epairJail || 'epair0b'} (${j.vnet[0]?.ip || '10.240.0.10'}) -> ${j.vnet[0]?.bridge || 'bridge0'}`,
+      ],
+    }));
+
+    return {
+      activeEnvironmentId: INITIAL_ENVIRONMENTS[0].id,
+      environments: INITIAL_ENVIRONMENTS,
+      settings: {
+        zpool: 'zroot',
+        baseRelease: '14.1-RELEASE-base',
+        linuxulatorEnabled: true,
+        defaultPfPolicy: 'block-all-default',
+        enforceRctl: true,
+      },
+      jails: seededJails,
+      domains: INITIAL_DOMAINS,
+      stacks: INITIAL_STACKS,
+      bridges: INITIAL_VNET_BRIDGES,
+      datasets: INITIAL_ZFS_DATASETS,
+      templates: INITIAL_TEMPLATES,
+      pfRules: INITIAL_PF_RULES,
+      daemons: INITIAL_DAEMONS,
+      logs: INITIAL_SYSLOGS,
+      sessions: INITIAL_SESSIONS,
+      artifacts: [],
+      liveFreeBsdHost:
+        os.platform() === 'freebsd' && process.env.FREEBSD_LIVE_EXEC === 'true',
+    };
+  }
+
+  private persist(): void {
+    atomicWriteFileSync(this.stateFile, JSON.stringify(this.state, null, 2), 0o600);
+  }
+
+  public appendAuditEvent(actor: string, event: string): void {
+    try {
+      const safeActor = sanitizeSingleLine(actor || 'system', 64);
+      const safeEvent = sanitizeSingleLine(event, 400);
+      const line = `${new Date().toISOString()} actor=${safeActor} ${safeEvent}\n`;
+      fs.appendFileSync(this.auditLogFile, line, { encoding: 'utf-8', mode: 0o600 });
+    } catch {
+      // Non-fatal in read-only environments
+    }
+  }
+
+  private safeWriteArtifactTo(baseDir: string, relativePath: string, content: string): void {
+    const cleanRel = relativePath.replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('\0')) {
+      throw new Error(`Invalid artifact path: ${relativePath}`);
+    }
+    const resolved = path.resolve(baseDir, cleanRel);
+    if (!resolved.startsWith(baseDir + path.sep)) {
+      throw new Error(`Invalid artifact path: ${relativePath}`);
+    }
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, content, { encoding: 'utf-8', mode: 0o640 });
+  }
+
+  public readArtifact(relativePath: string): { relativePath: string; content: string } {
+    const cleanRel = (relativePath || '').trim().replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('\0')) {
+      throw new Error('Access denied: invalid artifact path');
+    }
+    const resolved = path.resolve(this.artifactsDir, cleanRel);
+    if (!resolved.startsWith(this.artifactsDir + path.sep)) {
+      throw new Error('Access denied: path outside artifact directory');
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`Artifact not found: ${cleanRel}`);
+    }
+    const realBase = fs.realpathSync(this.artifactsDir);
+    const realTarget = fs.realpathSync(resolved);
+    if (!realTarget.startsWith(realBase + path.sep)) {
+      throw new Error('Access denied: symlink escape blocked');
+    }
+    return {
+      relativePath: cleanRel,
+      content: fs.readFileSync(realTarget, 'utf-8'),
+    };
+  }
+
+  private buildNginxDomainConf(d: ProxyDomain): string {
+    const safeSlug = d.domain.toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+    const lines: string[] = [
+      `# /usr/local/etc/nginx/conf.d/${safeSlug}.conf`,
+      `# Managed by DaemonDeck Nginx Proxy Manager — Upstream Jail: ${d.targetJailName}`,
+      `server {`,
+      `    listen 80;`,
+      `    server_name ${d.domain};`,
+    ];
+    if (d.ssl && d.forceHttps) {
+      lines.push(`    return 301 https://$host$request_uri;`, `}`, ``, `server {`);
+      lines.push(`    listen 443 ssl${d.http2 ? ' http2' : ''};`);
+      lines.push(`    server_name ${d.domain};`);
+      lines.push(`    ssl_certificate     /usr/local/etc/ssl/acme/${safeSlug}/fullchain.pem;`);
+      lines.push(`    ssl_certificate_key /usr/local/etc/ssl/acme/${safeSlug}/privkey.pem;`);
+      lines.push(`    ssl_protocols       TLSv1.2 TLSv1.3;`);
+    } else if (d.ssl) {
+      lines.push(`    listen 443 ssl${d.http2 ? ' http2' : ''};`);
+      lines.push(`    ssl_certificate     /usr/local/etc/ssl/acme/${safeSlug}/fullchain.pem;`);
+      lines.push(`    ssl_certificate_key /usr/local/etc/ssl/acme/${safeSlug}/privkey.pem;`);
+    }
+    if (d.basicAuthEnabled) {
+      lines.push(`    auth_basic           "Protected FreeBSD Service (${d.domain})";`);
+      lines.push(`    auth_basic_user_file /usr/local/etc/nginx/htpasswd/${safeSlug}.htpasswd;`);
+    }
+    lines.push(
+      `    location / {`,
+      `        proxy_pass http://${d.upstreamIp}:${d.upstreamPort};`,
+      `        proxy_http_version 1.1;`,
+      `        proxy_set_header Host $host;`,
+      `        proxy_set_header X-Real-IP $remote_addr;`,
+      `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`,
+      `        proxy_set_header X-Forwarded-Proto $scheme;`
+    );
+    if (d.websockets) {
+      lines.push(
+        `        proxy_set_header Upgrade $http_upgrade;`,
+        `        proxy_set_header Connection "upgrade";`
+      );
+    }
+    lines.push(`    }`, `}`);
+    return lines.join('\n') + '\n';
+  }
+
+  private buildJailPortAuthConf(jail: JailRecord): string {
+    const safeName = sanitizeJailId(jail.name);
+    const rawListenIp = jail.bindMode === 'local' ? '127.0.0.1' : jail.bindAddress || '0.0.0.0';
+    const listenIp = isValidIpv4(rawListenIp) ? rawListenIp : '127.0.0.1';
+    const hostPort = isValidPort(Number(jail.ports[0]?.hostPort)) ? Number(jail.ports[0]?.hostPort) : 8080;
+    const jailPort = isValidPort(Number(jail.ports[0]?.jailPort)) ? Number(jail.ports[0]?.jailPort) : hostPort;
+    const rawUpstreamIp = jail.vnet[0]?.ip || '10.240.0.10';
+    const upstreamIp = isValidIpv4(rawUpstreamIp) ? rawUpstreamIp : '10.240.0.10';
+    const safeLabel = sanitizeSingleLine(jail.name, 64).replace(/"/g, '');
+    return [
+      `# /usr/local/etc/nginx/conf.d/jail-guard-${safeName}.conf`,
+      `# Password-protected bind guard for jailed system "${safeLabel}"`,
+      `server {`,
+      `    listen ${listenIp}:${hostPort};`,
+      `    server_name _;`,
+      `    auth_basic "Jailed Port Access (${safeLabel})";`,
+      `    auth_basic_user_file /usr/local/etc/nginx/htpasswd/jail-${safeName}.htpasswd;`,
+      `    location / {`,
+      `        proxy_pass http://${upstreamIp}:${jailPort};`,
+      `        proxy_http_version 1.1;`,
+      `        proxy_set_header Host $host;`,
+      `        proxy_set_header X-Real-IP $remote_addr;`,
+      `    }`,
+      `}`,
+      ``,
+    ].join('\n');
+  }
+
+  public materializeAllArtifacts(): void {
+    // Stage into a fresh sibling directory first, then swap cleanly so concurrent readers
+    // never observe a deleted or half-written artifacts directory (TOCTOU race fix).
+    const stagingDir = `${this.artifactsDir}.staging.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const prevBackupDir = `${this.artifactsDir}.prev.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.mkdirSync(stagingDir, { recursive: true });
+
+    const files: ArtifactFileEntry[] = [];
+
+    try {
+      for (const jail of this.state.jails) {
+        const safeName = sanitizeJailId(jail.name);
+        const safeRcName = sanitizeJailId(jail.rcServiceName || `${safeName}_svc`);
+        const jailConfPath = `etc/jail.conf.d/${safeName}.conf`;
+        const rcPath = `usr/local/etc/rc.d/${safeRcName}`;
+        const fstabPath = `etc/fstab.${safeName}`;
+
+        this.safeWriteArtifactTo(stagingDir, jailConfPath, jail.jailConf + '\n');
+        this.safeWriteArtifactTo(stagingDir, rcPath, jail.rcScript + '\n');
+        this.safeWriteArtifactTo(stagingDir, fstabPath, jail.fstabConf + '\n');
+
+        files.push(
+          {
+            relativePath: jailConfPath,
+            sizeBytes: Buffer.byteLength(jail.jailConf + '\n'),
+            category: 'jail.conf',
+          },
+          {
+            relativePath: rcPath,
+            sizeBytes: Buffer.byteLength(jail.rcScript + '\n'),
+            category: 'rc.d',
+          },
+          {
+            relativePath: fstabPath,
+            sizeBytes: Buffer.byteLength(jail.fstabConf + '\n'),
+            category: 'fstab',
+          }
+        );
+
+        if (jail.portAuthEnabled) {
+          const guardPath = `usr/local/etc/nginx/conf.d/jail-guard-${safeName}.conf`;
+          const guardConf = this.buildJailPortAuthConf(jail);
+          this.safeWriteArtifactTo(stagingDir, guardPath, guardConf);
+          files.push({
+            relativePath: guardPath,
+            sizeBytes: Buffer.byteLength(guardConf),
+            category: 'nginx',
+          });
+        }
+      }
+
+      for (const d of (this.state.domains || []).filter((x) => x.enabled)) {
+        if (!isValidDomainName(d.domain)) continue;
+        const safeSlug = d.domain.toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+        const vhostPath = `usr/local/etc/nginx/conf.d/${safeSlug}.conf`;
+        const vhostConf = this.buildNginxDomainConf(d);
+        this.safeWriteArtifactTo(stagingDir, vhostPath, vhostConf);
+        files.push({
+          relativePath: vhostPath,
+          sizeBytes: Buffer.byteLength(vhostConf),
+          category: 'nginx',
+        });
+      }
+
+      const pfText = this.buildMasterPfConf();
+      this.safeWriteArtifactTo(stagingDir, 'etc/pf.conf', pfText);
+      files.push({
+        relativePath: 'etc/pf.conf',
+        sizeBytes: Buffer.byteLength(pfText),
+        category: 'pf.conf',
+      });
+
+      const bootstrapText = this.buildMasterBootstrapScript();
+      this.safeWriteArtifactTo(stagingDir, 'bootstrap_freebsd_host.sh', bootstrapText);
+      files.push({
+        relativePath: 'bootstrap_freebsd_host.sh',
+        sizeBytes: Buffer.byteLength(bootstrapText),
+        category: 'bootstrap',
+      });
+
+      // Atomic directory swap
+      if (fs.existsSync(this.artifactsDir)) {
+        fs.renameSync(this.artifactsDir, prevBackupDir);
+      }
+      fs.renameSync(stagingDir, this.artifactsDir);
+      if (fs.existsSync(prevBackupDir)) {
+        fs.rmSync(prevBackupDir, { recursive: true, force: true });
+      }
+    } catch (err) {
+      if (fs.existsSync(stagingDir)) {
+        fs.rmSync(stagingDir, { recursive: true, force: true });
+      }
+      if (!fs.existsSync(this.artifactsDir) && fs.existsSync(prevBackupDir)) {
+        fs.renameSync(prevBackupDir, this.artifactsDir);
+      }
+      throw err;
+    }
+
+    this.state.artifacts = files;
+  }
+
+  public buildMasterPfConf(): string {
+    const enabledRules = [...this.state.pfRules]
+      .filter((x) => x.enabled)
+      .sort((a, b) => a.order - b.order);
+
+    const natRules = enabledRules.filter((r) => r.action === 'nat');
+    const rdrRules = enabledRules.filter((r) => r.action === 'rdr pass');
+    const filterRules = enabledRules.filter((r) => r.action !== 'nat' && r.action !== 'rdr pass');
+
+    const lines = [
+      '# /etc/pf.conf — Generated by DaemonDeck Backend Control Plane',
+      '# Section order complies strictly with pfctl(8): Options -> Scrub -> Translation (nat/rdr) -> Filtering',
+      'ext_if = "lagg0"',
+      'set skip on lo0',
+      'scrub in all',
+      '',
+      '# --- 1. Translation (NAT & Port Redirects) ---',
+    ];
+    for (const r of natRules) {
+      if (!isValidIfaceName(r.iface) || !isValidPfAddr(r.src) || !isValidPfAddr(r.dst)) continue;
+      const targetIface = r.iface === 'lagg0' ? '$ext_if' : r.iface;
+      const comment = sanitizeSingleLine(r.comment, 160);
+      lines.push(`nat on ${targetIface} from ${r.src} to ${r.dst} -> (${targetIface}) # ${comment}`);
+    }
+    for (const r of rdrRules) {
+      if (
+        !isValidIfaceName(r.iface) ||
+        !isValidPfProto(r.proto) ||
+        !isValidPfAddr(r.dst) ||
+        !isValidPfPort(r.port)
+      ) {
+        continue;
+      }
+      const [hp, jp] = r.port.split('->').map((s) => s.trim());
+      const targetIface = r.iface === 'lagg0' ? '$ext_if' : r.iface;
+      const comment = sanitizeSingleLine(r.comment, 160);
+      lines.push(
+        `rdr pass on ${targetIface} proto ${r.proto} to (${targetIface}) port ${hp || r.port} -> ${r.dst} port ${jp || hp || r.port} # ${comment}`
+      );
+    }
+
+    lines.push('', '# --- 2. Packet Filtering (VNET Isolation & Policy) ---');
+    for (const r of filterRules) {
+      if (
+        !isValidPfAction(r.action) ||
+        !isValidPfDirection(r.direction) ||
+        !isValidIfaceName(r.iface) ||
+        !isValidPfProto(r.proto) ||
+        !isValidPfAddr(r.src) ||
+        !isValidPfAddr(r.dst) ||
+        !isValidPfPort(r.port)
+      ) {
+        continue;
+      }
+      const portPart = r.port && r.port !== '*' ? ` port ${r.port}` : '';
+      const comment = sanitizeSingleLine(r.comment, 160);
+      lines.push(
+        `${r.action} ${r.direction} quick on ${r.iface} proto ${r.proto} from ${r.src} to ${r.dst}${portPart} # ${comment}`
+      );
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  public buildMasterBootstrapScript(): string {
+    const lines = [
+      '#!/bin/sh',
+      '# DaemonDeck Complete FreeBSD Host Provisioning Bundle',
+      '# Applies ZFS datasets, VNET bridges, IP forwarding, jail.conf.d, rc.d daemon(8) scripts, fstab nullfs mounts, and pf.conf',
+      'set -eu',
+      '',
+      '# 0. Enable IPv4 forwarding for VNET bridge routing',
+      'sysrc gateway_enable="YES"',
+      'sysctl -q net.inet.ip.forwarding=1',
+      '',
+      '# 1. Create isolated ZFS datasets',
+    ];
+    const allowedComp = new Set(['lz4', 'zstd', 'off']);
+    const allowedRec = new Set(['4k', '8k', '16k', '32k', '64k', '128k', '256k', '512k', '1M']);
+    for (const ds of this.state.datasets) {
+      if (!isValidZfsDatasetName(ds.name)) continue;
+      const comp = allowedComp.has(ds.compression) ? ds.compression : 'lz4';
+      const rec = allowedRec.has(ds.recordsize) ? ds.recordsize : '128k';
+      const quota = Math.max(1, Math.min(100000, Math.round(Number(ds.quotaGb) || 50)));
+      lines.push(
+        `zfs list "${ds.name}" >/dev/null 2>&1 || zfs create -p -o compression=${comp} -o recordsize=${rec} -o quota=${quota}G "${ds.name}"`
+      );
+    }
+    lines.push('', '# 2. Create VNET Bridges');
+    for (const b of this.state.bridges) {
+      if (!isValidIfaceName(b.bridgeIface) || !isValidIpv4(b.gateway) || !isValidCidr(b.subnet)) continue;
+      const mask = parseCidrMask(b.subnet);
+      const mtu = Math.max(576, Math.min(9000, Math.round(Number(b.mtu) || 1500)));
+      const safeName = shellDoubleQuoteEscape(sanitizeJailId(b.name));
+      lines.push(
+        `ifconfig ${b.bridgeIface} >/dev/null 2>&1 || ifconfig ${b.bridgeIface} create inet ${b.gateway}/${mask} mtu ${mtu} description "${safeName}" up`
+      );
+    }
+    lines.push('', '# 3. Reload PF isolation ruleset');
+    lines.push('pfctl -nf /etc/pf.conf && pfctl -f /etc/pf.conf');
+    lines.push('', '# 4. Start VNET Jails & rc.d services');
+    for (const j of this.state.jails.filter((x) => x.state === 'Running')) {
+      const safe = sanitizeJailId(j.name);
+      const safeRc = sanitizeJailId(j.rcServiceName || `${safe}_svc`);
+      lines.push(`service jail onestart ${safe}`);
+      lines.push(`sysrc -j ${safe} ${safeRc}_enable="YES"`);
+      lines.push(`service -j ${safe} ${safeRc} start`);
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  private tryNativeExec(binary: string, args: string[]): void {
+    if (!this.state.liveFreeBsdHost) return;
+    // Parameterized execFileSync (never shell: true) only when explicitly enabled on a FreeBSD host
+    try {
+      execFileSync(binary, args, { stdio: 'ignore', timeout: 8000 });
+    } catch {
+      // Non-fatal fallback recorded in syslog
+    }
+  }
+
+  public addLog(
+    level: SyslogEntry['level'],
+    category: SyslogEntry['category'],
+    message: string
+  ): void {
+    const safeMsg = sanitizeSingleLine(message, 500);
+    this.state.logs.unshift({
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: nowStamp(),
+      level,
+      category,
+      message: safeMsg,
+    });
+    if (this.state.logs.length > 250) {
+      this.state.logs = this.state.logs.slice(0, 250);
+    }
+    if (level === 'PF BLOCK' || level === 'JAIL' || category === 'PF LOG') {
+      this.appendAuditEvent(category, `[${level}] ${safeMsg}`);
+    }
+  }
+
+  public getState(): BackendState {
+    return this.state;
+  }
+
+  public transpile(mode: TranspilerMode, source: string, stackName?: string): TranspileResult {
+    const maxJid = this.state.jails.reduce((m, j) => Math.max(m, j.jid), 120);
+    const nextIp = 40 + (this.state.jails.length % 180);
+    const maxBridgeIdx = this.state.bridges.reduce((m, b) => {
+      const num = parseInt(b.bridgeIface.replace(/^bridge/, ''), 10);
+      return Number.isFinite(num) ? Math.max(m, num) : m;
+    }, 1);
+    const nextBridge = Math.max(10, maxBridgeIdx + 1);
+    const nextEpair = maxJid + 100;
+    const usedIps = [
+      ...this.state.jails.flatMap((j) => j.vnet.map((v) => v.ip)),
+      ...this.state.bridges.map((b) => b.gateway),
+    ];
+
+    if (mode === 'dockerfile') {
+      return transpileDockerfile(source, {
+        defaultJailName: stackName,
+        zpool: this.state.settings.zpool,
+        baseRelease: this.state.settings.baseRelease,
+        startIpOctet: nextIp,
+        startBridgeIndex: 0,
+        startEpairIndex: nextEpair,
+        existingBridges: this.state.bridges,
+        usedIps,
+      });
+    }
+    if (mode === 'dockerfile-yaml') {
+      return transpileDockerfileYaml(source, {
+        stackName,
+        zpool: this.state.settings.zpool,
+        baseRelease: this.state.settings.baseRelease,
+        startIpOctet: nextIp,
+        startBridgeIndex: nextBridge,
+        startEpairIndex: nextEpair,
+        existingBridges: this.state.bridges,
+        usedIps,
+      });
+    }
+    return transpileComposeYaml(source, {
+      stackName,
+      zpool: this.state.settings.zpool,
+      baseRelease: this.state.settings.baseRelease,
+      startIpOctet: nextIp,
+      startBridgeIndex: nextBridge,
+      startEpairIndex: nextEpair,
+      existingBridges: this.state.bridges,
+      usedIps,
+    });
+  }
+
+  public deployFromOci(payload: {
+    mode: TranspilerMode;
+    source: string;
+    stackName?: string;
+    sourceType?: 'dockerfile' | 'compose' | 'dockerfile-yaml' | 'catalog';
+    bindMode?: 'local' | 'vnet' | 'all';
+    bindAddress?: string;
+    hostPort?: number;
+    portAuthEnabled?: boolean;
+    portAuthUser?: string;
+    portAuthPassword?: string;
+  }): { ok: boolean; errors?: string[]; jails?: JailRecord[]; stack?: ComposeStack } {
+    if (payload.bindAddress?.trim() && !isValidIpv4(payload.bindAddress.trim())) {
+      return { ok: false, errors: ['Invalid bindAddress: must be a valid IPv4 address (e.g. 127.0.0.1 or 0.0.0.0).'] };
+    }
+    if (payload.hostPort !== undefined && !isValidPort(Number(payload.hostPort))) {
+      return { ok: false, errors: ['Invalid hostPort: must be an integer between 1 and 65535.'] };
+    }
+    if (payload.portAuthEnabled && payload.portAuthUser?.trim() && !isValidAuthUser(payload.portAuthUser.trim())) {
+      return { ok: false, errors: ['Invalid portAuthUser: use 1–64 alphanumeric/._- characters.'] };
+    }
+
+    const res = this.transpile(payload.mode, payload.source, payload.stackName);
+    if (!res.ok || res.services.length === 0) {
+      return { ok: false, errors: res.errors };
+    }
+
+    const maxJid = this.state.jails.reduce((m, j) => Math.max(m, j.jid), 115);
+    const existingNames = new Set(this.state.jails.map((j) => j.name));
+    const createdJails: JailRecord[] = [];
+    let nextRuleOrder = this.state.pfRules.reduce((m, r) => Math.max(m, r.order), 42) + 2;
+
+    res.services.forEach((svc, idx) => {
+      const jid = maxJid + (idx + 1) * 2;
+      const uniqueName = existingNames.has(svc.serviceName)
+        ? `${svc.serviceName}-${jid}`
+        : svc.serviceName;
+      existingNames.add(uniqueName);
+      const createdAt = isoUtc();
+
+      const primaryNet = svc.networks.find((n) => !n.internalOnly) || svc.networks[0];
+      const effectiveBindMode: 'local' | 'vnet' | 'all' =
+        payload.bindMode ||
+        (svc.ports[0]?.hostIp === '127.0.0.1'
+          ? 'local'
+          : svc.ports.length > 0
+            ? 'all'
+            : 'vnet');
+      const effectiveBindAddress =
+        payload.bindAddress?.trim() ||
+        (effectiveBindMode === 'local'
+          ? '127.0.0.1'
+          : effectiveBindMode === 'all'
+            ? '0.0.0.0'
+            : primaryNet?.ip || '10.240.0.40');
+
+      const effectivePorts = svc.ports.map((p, pIdx) => ({
+        ...p,
+        hostPort: idx === 0 && pIdx === 0 && payload.hostPort ? Number(payload.hostPort) : p.hostPort,
+        hostIp: effectiveBindMode === 'local' ? '127.0.0.1' : effectiveBindAddress,
+      }));
+      if (effectivePorts.length === 0 && idx === 0 && payload.hostPort && isValidPort(Number(payload.hostPort))) {
+        effectivePorts.push({
+          hostIp: effectiveBindMode === 'local' ? '127.0.0.1' : effectiveBindAddress,
+          hostPort: Number(payload.hostPort),
+          jailPort: Number(payload.hostPort),
+          protocol: 'tcp',
+        });
+      }
+
+      const authEnabled = Boolean(payload.portAuthEnabled) && idx === 0;
+      const authUser = authEnabled ? payload.portAuthUser?.trim() || 'admin' : undefined;
+      // Salted scrypt confirmation prefix only; never store raw plaintext password in state.json
+      const authDigestPrefix =
+        authEnabled && payload.portAuthPassword
+          ? crypto.scryptSync(payload.portAuthPassword, `${authUser}:${uniqueName}`, 16).toString('hex').slice(0, 10)
+          : undefined;
+
+      const jail: JailRecord = {
+        jid,
+        name: uniqueName,
+        hostname: `${uniqueName}.datacenter.internal`,
+        state: 'Running',
+        originImage: svc.originImage,
+        sourceType: payload.sourceType || payload.mode,
+        stackName:
+          payload.mode === 'compose' || payload.mode === 'dockerfile-yaml' ? res.stackName : undefined,
+        cpuPct: Number((4.2 + (idx % 4) * 2.7).toFixed(1)),
+        cpuLimitPct: svc.cpuLimitPct,
+        memUsedMb: Math.min(svc.memLimitMb, 320 + idx * 180),
+        memLimitMb: svc.memLimitMb,
+        baseTemplate:
+          svc.linuxulator && this.state.settings.linuxulatorEnabled
+            ? 'linuxulator-c7'
+            : this.state.settings.baseRelease,
+        linuxulator: svc.linuxulator && this.state.settings.linuxulatorEnabled,
+        readOnlyRoot: svc.readOnlyRoot,
+        restartPolicy: svc.restartPolicy,
+        user: svc.user,
+        workdir: svc.workdir,
+        cmd: svc.cmd,
+        env: svc.env,
+        vnet: svc.networks,
+        volumes: svc.volumes,
+        ports: effectivePorts,
+        bindMode: effectiveBindMode,
+        bindAddress: effectiveBindAddress,
+        portAuthEnabled: authEnabled,
+        portAuthUser: authUser,
+        rcServiceName: svc.rcServiceName,
+        rcScript: svc.rcScript,
+        jailConf: svc.jailConf,
+        fstabConf: svc.fstabConf,
+        pfRules: svc.pfRules,
+        zfsDataset: `${this.state.settings.zpool}/jails/${uniqueName}`,
+        snapshots: [
+          {
+            id: `snap-${jid}-init`,
+            name: `${this.state.settings.zpool}/jails/${uniqueName}@initial-provision`,
+            dataset: `${this.state.settings.zpool}/jails/${uniqueName}`,
+            createdAt,
+            sizeMb: 28,
+          },
+        ],
+        logs: [
+          `[${createdAt}] [bastille] Provisioned ZFS dataset ${this.state.settings.zpool}/jails/${uniqueName}`,
+          `[${createdAt}] [vnet] Bound ${svc.networks.map((n) => `${n.ip} (${n.epairJail} -> ${n.bridge})`).join(', ')} (bind=${effectiveBindMode}:${effectiveBindAddress})`,
+          `[${createdAt}] [rc.subr] Installed /usr/local/etc/rc.d/${svc.rcServiceName} (daemon -f -r)`,
+          ...(authEnabled
+            ? [
+                `[${createdAt}] [nginx-guard] Enabled HTTP Basic Auth on bound port (user=${authUser}${authDigestPrefix ? `, sha256=${authDigestPrefix}…` : ''})`,
+              ]
+            : []),
+          `[${createdAt}] [daemon(8)] Running: ${svc.cmd}`,
+        ],
+        createdAt,
+      };
+      createdJails.push(jail);
+
+      for (const port of effectivePorts) {
+        if (!primaryNet || effectiveBindMode === 'vnet') continue;
+        this.state.pfRules.push({
+          id: `pf-${Date.now()}-${jid}-${port.hostPort}`,
+          order: nextRuleOrder++,
+          action: 'rdr pass',
+          direction: 'rdr',
+          iface: port.hostIp === '127.0.0.1' ? 'lo0' : 'lagg0',
+          proto: port.protocol,
+          src: 'any',
+          dst: primaryNet.ip,
+          port: `${port.hostPort} -> ${port.jailPort}`,
+          comment: `${uniqueName} (${svc.originImage}) port forward`,
+          enabled: true,
+          hits: 0,
+        });
+      }
+    });
+
+    // Add VNET bridges + automatic Docker-like NAT, internal egress block, and cross-bridge PF isolation
+    const existingBridges = new Set(this.state.bridges.map((b) => b.bridgeIface));
+    const newlyAddedBridges: VnetBridge[] = [];
+    for (const b of res.networks) {
+      if (!existingBridges.has(b.bridgeIface)) {
+        this.state.bridges.push(b);
+        existingBridges.add(b.bridgeIface);
+        newlyAddedBridges.push(b);
+        if (b.internalOnly) {
+          this.state.pfRules.push({
+            id: `pf-int-${Date.now()}-${b.bridgeIface}`,
+            order: nextRuleOrder++,
+            action: 'block',
+            direction: 'out',
+            iface: b.bridgeIface,
+            proto: 'all',
+            src: b.subnet,
+            dst: `! ${b.subnet}`,
+            port: '*',
+            comment: `Internal-only VNET isolation for "${b.name}"`,
+            enabled: true,
+            hits: 0,
+          });
+        } else {
+          const hasNat = this.state.pfRules.some(
+            (r) => r.action === 'nat' && r.src === b.subnet
+          );
+          if (!hasNat) {
+            this.state.pfRules.push({
+              id: `pf-nat-${Date.now()}-${b.bridgeIface}`,
+              order: Math.max(1, Math.min(9, nextRuleOrder++)),
+              action: 'nat',
+              direction: 'nat',
+              iface: 'lagg0',
+              proto: 'all',
+              src: b.subnet,
+              dst: 'any',
+              port: '*',
+              comment: `Outbound NAT for VNET bridge "${b.name}" (${b.bridgeIface})`,
+              enabled: true,
+              hits: 0,
+            });
+          }
+        }
+      }
+    }
+
+    // Automatically isolate multiple newly created bridges from each other (matches Docker bridge isolation)
+    if (newlyAddedBridges.length > 1) {
+      for (let i = 0; i < newlyAddedBridges.length; i++) {
+        for (let k = i + 1; k < newlyAddedBridges.length; k++) {
+          const a = newlyAddedBridges[i];
+          const b = newlyAddedBridges[k];
+          this.state.pfRules.push({
+            id: `pf-iso-${Date.now()}-${a.bridgeIface}-${b.bridgeIface}`,
+            order: nextRuleOrder++,
+            action: 'block',
+            direction: 'in',
+            iface: a.bridgeIface,
+            proto: 'all',
+            src: a.subnet,
+            dst: b.subnet,
+            port: '*',
+            comment: `Zero-trust isolation: block ${a.name} -> ${b.name}`,
+            enabled: true,
+            hits: 0,
+          });
+          this.state.pfRules.push({
+            id: `pf-iso-${Date.now()}-${b.bridgeIface}-${a.bridgeIface}`,
+            order: nextRuleOrder++,
+            action: 'block',
+            direction: 'in',
+            iface: b.bridgeIface,
+            proto: 'all',
+            src: b.subnet,
+            dst: a.subnet,
+            port: '*',
+            comment: `Zero-trust isolation: block ${b.name} -> ${a.name}`,
+            enabled: true,
+            hits: 0,
+          });
+        }
+      }
+    }
+
+    // Add ZFS datasets
+    const existingDs = new Set(this.state.datasets.map((d) => d.name));
+    for (const ds of res.datasets) {
+      if (!existingDs.has(ds.name)) {
+        this.state.datasets.push(ds);
+        existingDs.add(ds.name);
+      }
+    }
+
+    this.state.jails = [...createdJails, ...this.state.jails];
+
+    let createdStack: ComposeStack | undefined;
+    if (payload.mode === 'compose' || payload.mode === 'dockerfile-yaml') {
+      const stackLabel = payload.mode === 'dockerfile-yaml' ? 'docker-file.yaml' : 'Compose';
+      createdStack = {
+        id: `stack-${Date.now()}`,
+        name: res.stackName,
+        sourceFormat: payload.mode,
+        rawYaml: payload.source,
+        networks: res.networks.map((n) => n.name),
+        volumes: res.datasets
+          .filter((d) => d.name.includes('/volumes/'))
+          .map((d) => d.name.split('/').pop() || d.name),
+        serviceNames: createdJails.map((j) => j.name),
+        jailJids: createdJails.map((j) => j.jid),
+        createdAt: isoUtc(),
+        status: 'Active',
+      };
+      this.state.stacks.unshift(createdStack);
+      this.addLog(
+        'JAIL',
+        'JAILS',
+        `bastille: created & launched ${stackLabel} stack "${createdStack.name}" (${createdJails.length} jails, ${res.networks.length} VNET bridges, ${res.datasets.length} ZFS datasets)`
+      );
+    } else {
+      const j = createdJails[0];
+      this.addLog(
+        'JAIL',
+        'JAILS',
+        `kernel: [bastille] spawned jail "${j.name}" (JID ${j.jid}) on ${j.vnet[0]?.bridge} (${j.vnet[0]?.ip})`
+      );
+    }
+
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, jails: createdJails, stack: createdStack };
+  }
+
+  public createCustomJail(input: {
+    name: string;
+    originImage?: string;
+    baseTemplate?: string;
+    bridgeIface?: string;
+    cpuLimitPct?: number;
+    memLimitMb?: number;
+    cmd?: string;
+    ports?: string;
+    volumes?: string;
+    envText?: string;
+    restartPolicy?: 'always' | 'unless-stopped' | 'on-failure' | 'no';
+    readOnlyRoot?: boolean;
+    bindMode?: 'local' | 'vnet' | 'all';
+    bindAddress?: string;
+    portAuthEnabled?: boolean;
+    portAuthUser?: string;
+    portAuthPassword?: string;
+  }): { ok: boolean; error?: string; jail?: JailRecord } {
+    const cleanName = sanitizeHostname(input.name || '');
+    if (!input.name || cleanName.length < 2) {
+      return { ok: false, error: 'Container/Jail name must be at least 2 characters.' };
+    }
+    if (this.state.jails.some((j) => j.name === cleanName)) {
+      return { ok: false, error: `A jail named "${cleanName}" already exists.` };
+    }
+
+    const bridge =
+      this.state.bridges.find((b) => b.bridgeIface === input.bridgeIface) ||
+      this.state.bridges[0];
+    const maxJid = this.state.jails.reduce((m, j) => Math.max(m, j.jid), 115);
+    const jid = maxJid + 2;
+    const prefix = bridge.subnet.split('.').slice(0, 3).join('.');
+    const ip = `${prefix}.${40 + (jid % 180)}`;
+    const safeId = sanitizeJailId(cleanName);
+    const zpool = this.state.settings.zpool;
+    const cmd = input.cmd?.trim() || '/bin/sh /etc/rc';
+    const cpuLimitPct = Math.max(25, Number(input.cpuLimitPct) || 200);
+    const memLimitMb = Math.max(128, Number(input.memLimitMb) || 2048);
+    const baseTemplate = input.baseTemplate || this.state.settings.baseRelease;
+
+    const bindMode: 'local' | 'vnet' | 'all' =
+      input.bindMode === 'local' || input.bindMode === 'vnet' || input.bindMode === 'all'
+        ? input.bindMode
+        : 'local';
+    if (input.bindAddress?.trim() && !isValidIpv4(input.bindAddress.trim())) {
+      return { ok: false, error: 'Invalid bindAddress: must be a valid IPv4 address.' };
+    }
+    const bindAddress =
+      input.bindAddress?.trim() ||
+      (bindMode === 'local' ? '127.0.0.1' : bindMode === 'all' ? '0.0.0.0' : ip);
+    if (input.portAuthEnabled && input.portAuthUser?.trim() && !isValidAuthUser(input.portAuthUser.trim())) {
+      return { ok: false, error: 'Invalid portAuthUser: use 1–64 alphanumeric/._- characters.' };
+    }
+
+    // Parse ports "8080:80, 8443:443/tcp"
+    const ports: JailRecord['ports'] = [];
+    if (input.ports?.trim()) {
+      for (const token of input.ports.split(/[\n,]+/)) {
+        const t = token.trim();
+        if (!t) continue;
+        const proto: 'tcp' | 'udp' = t.endsWith('/udp') ? 'udp' : 'tcp';
+        const parts = t.replace(/\/(tcp|udp)$/, '').split(':');
+        const hp = parseInt(parts[0], 10);
+        const jp = parseInt(parts[1] || parts[0], 10);
+        if (isValidPort(hp) && isValidPort(jp)) {
+          ports.push({ hostIp: bindAddress, hostPort: hp, jailPort: jp, protocol: proto });
+        }
+      }
+    }
+
+    // Parse volumes "myvol:/data:rw" (block whitespace, newlines, and traversal segments)
+    const volumes: JailRecord['volumes'] = [];
+    if (input.volumes?.trim()) {
+      for (const line of input.volumes.split('\n')) {
+        const t = line.trim();
+        if (!t || !t.includes(':')) continue;
+        const [srcRaw, targetRaw, modeRaw] = t.split(':');
+        const src = (srcRaw || '').replace(/[\r\n\t\s\0]+/g, '').replace(/\.{2,}/g, '');
+        const target = (targetRaw || '').replace(/[\r\n\t\s\0]+/g, '').replace(/\.{2,}/g, '');
+        if (!src || !target) continue;
+        const normalizedTarget = target.startsWith('/') ? target : `/${target}`;
+        const mode: 'rw' | 'ro' = modeRaw?.trim() === 'ro' ? 'ro' : 'rw';
+        const isBind = src.startsWith('/');
+        const ds = isBind ? `${zpool}/stacks/${safeId}` : `${zpool}/volumes/${sanitizeJailId(src)}`;
+        volumes.push({
+          source: isBind ? src : `/${ds}`,
+          target: normalizedTarget,
+          zfsDataset: ds,
+          mode,
+          kind: isBind ? 'bind' : 'volume',
+        });
+        if (!isBind && !this.state.datasets.some((d) => d.name === ds)) {
+          this.state.datasets.push({
+            name: ds,
+            mountpoint: `/${ds}`,
+            usedGb: 0.05,
+            quotaGb: 50,
+            compression: 'lz4',
+            recordsize: '128k',
+            ownerJail: cleanName,
+          });
+        }
+      }
+    }
+
+    // Parse ENV "KEY=VAL" — strictly validate POSIX env identifiers to defeat shell injection
+    const env: Record<string, string> = {};
+    if (input.envText?.trim()) {
+      for (const line of input.envText.split('\n')) {
+        const idx = line.indexOf('=');
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (isValidEnvKey(k)) {
+            env[k] = sanitizeSingleLine(v, 512);
+          }
+        }
+      }
+    }
+
+    const rcServiceName = `${safeId}_svc`;
+    const restartPolicy = input.restartPolicy || 'unless-stopped';
+    const restartFlag = restartPolicy === 'no' ? '' : ' -r -R 3';
+    const envLines = Object.entries(env)
+      .filter(([k]) => isValidEnvKey(k))
+      .map(([k, v]) => `export ${k}="${shellDoubleQuoteEscape(v)}"`)
+      .join('\n');
+    const safeCmd = shellDoubleQuoteEscape(cmd);
+
+    const rcScript = `#!/bin/sh
+# PROVIDE: ${rcServiceName}
+# REQUIRE: NETWORKING LOGIN
+# KEYWORD: shutdown
+. /etc/rc.subr
+name="${rcServiceName}"
+rcvar="${rcServiceName}_enable"
+pidfile="/var/run/\${name}.pid"
+command="/usr/sbin/daemon"
+${envLines ? envLines + '\n' : ''}command_args="-f${restartFlag} -P \${pidfile} -o /var/log/\${name}.log -- ${safeCmd}"
+load_rc_config \$name
+: \${${rcServiceName}_enable:="YES"}
+run_rc_command "\$1"`;
+
+    const fstabConf =
+      `# /etc/fstab.${safeId} — ZFS + nullfs Storage Separation\n` +
+      (volumes.length > 0
+        ? volumes
+            .map((v) => `${v.source}\t/${zpool}/jails/${cleanName}/root${v.target}\tnullfs\t${v.mode}\t0\t0`)
+            .join('\n')
+        : `# Isolated ZFS root dataset /${zpool}/jails/${cleanName}/root`);
+
+    const jailConf = `# Bastille / jail.conf mapped automatically
+${safeId} {
+  host.hostname = "${cleanName}.datacenter.internal";
+  path = "/${zpool}/jails/${cleanName}/root";
+  vnet = "new";
+  vnet.interface = "epair${jid}b";
+  mount.fstab = "/etc/fstab.${safeId}";
+  mount.devfs;
+  devfs_ruleset = 5;
+  enforce_statfs = 2;
+  exec.prestart += "ifconfig epair${jid} create up && ifconfig ${bridge.bridgeIface} addm epair${jid}a";
+  exec.start += "ifconfig epair${jid}b inet ${ip}/24 up";
+  exec.start += "/bin/sh /etc/rc";
+  rctl.pcpu = "${cpuLimitPct}%";
+  rctl.memoryuse = "${memLimitMb}M";
+}`;
+
+    const createdAt = isoUtc();
+    const portAuthEnabled = Boolean(input.portAuthEnabled);
+    const portAuthUser = portAuthEnabled ? input.portAuthUser?.trim() || 'admin' : undefined;
+    const jail: JailRecord = {
+      jid,
+      name: cleanName,
+      hostname: `${cleanName}.datacenter.internal`,
+      state: 'Running',
+      originImage: input.originImage?.trim() || 'freebsd:14.1-base',
+      sourceType: 'bastille',
+      cpuPct: 3.1,
+      cpuLimitPct,
+      memUsedMb: Math.min(memLimitMb, 256),
+      memLimitMb,
+      baseTemplate,
+      linuxulator: baseTemplate.includes('linuxulator'),
+      readOnlyRoot: Boolean(input.readOnlyRoot),
+      restartPolicy,
+      user: 'root',
+      workdir: '/app',
+      cmd,
+      env,
+      vnet: [
+        {
+          networkName: bridge.name,
+          bridge: bridge.bridgeIface,
+          epairHost: `epair${jid}a`,
+          epairJail: `epair${jid}b`,
+          ip,
+          subnet: bridge.subnet,
+          gateway: bridge.gateway,
+          internalOnly: bridge.internalOnly,
+        },
+      ],
+      volumes,
+      ports,
+      bindMode,
+      bindAddress,
+      portAuthEnabled,
+      portAuthUser,
+      rcServiceName,
+      rcScript,
+      jailConf,
+      fstabConf,
+      pfRules: ports.map(
+        (p) =>
+          `rdr pass on ${bindMode === 'local' ? 'lo0' : '$ext_if'} proto ${p.protocol} to (${bindMode === 'local' ? 'lo0' : '$ext_if'}) port ${p.hostPort} -> ${ip} port ${p.jailPort} # ${safeId}`
+      ),
+      zfsDataset: `${zpool}/jails/${cleanName}`,
+      snapshots: [
+        {
+          id: `snap-${jid}-init`,
+          name: `${zpool}/jails/${cleanName}@created`,
+          dataset: `${zpool}/jails/${cleanName}`,
+          createdAt,
+          sizeMb: 24,
+        },
+      ],
+      logs: [
+        `[${createdAt}] [bastille] Created VNET jail ${cleanName} (JID #${jid}) on ${bridge.bridgeIface} (${ip})`,
+        `[${createdAt}] [rc.subr] Started /usr/local/etc/rc.d/${rcServiceName}: ${cmd}`,
+        ...(portAuthEnabled
+          ? [`[${createdAt}] [nginx-guard] Password protection enabled on bound port for user "${portAuthUser}"`]
+          : []),
+      ],
+      createdAt,
+    };
+
+    this.state.jails.unshift(jail);
+    this.state.datasets.push({
+      name: jail.zfsDataset,
+      mountpoint: `/${jail.zfsDataset}`,
+      usedGb: 0.34,
+      quotaGb: 20,
+      compression: 'lz4',
+      recordsize: '128k',
+      ownerJail: cleanName,
+      readOnly: jail.readOnlyRoot,
+    });
+
+    let nextOrder = this.state.pfRules.reduce((m, r) => Math.max(m, r.order), 42) + 2;
+    for (const p of ports) {
+      if (bindMode === 'vnet') continue;
+      this.state.pfRules.push({
+        id: `pf-${Date.now()}-${p.hostPort}`,
+        order: nextOrder++,
+        action: 'rdr pass',
+        direction: 'rdr',
+        iface: bindMode === 'local' ? 'lo0' : 'lagg0',
+        proto: p.protocol,
+        src: 'any',
+        dst: ip,
+        port: `${p.hostPort} -> ${p.jailPort}`,
+        comment: `${cleanName} published port`,
+        enabled: true,
+        hits: 0,
+      });
+    }
+
+    this.addLog('JAIL', 'JAILS', `bastille: provisioned jail "${cleanName}" (JID ${jid}) on ${bridge.bridgeIface} (${ip})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, jail };
+  }
+
+  public performJailAction(
+    jid: number,
+    action: 'start' | 'stop' | 'restart' | 'pause' | 'resume' | 'kill' | 'recreate' | 'remove'
+  ): { ok: boolean; error?: string } {
+    const idx = this.state.jails.findIndex((j) => j.jid === jid);
+    if (idx === -1) return { ok: false, error: `Jail #${jid} not found.` };
+    const jail = this.state.jails[idx];
+
+    if (action === 'remove') {
+      this.tryNativeExec('bastille', ['destroy', '-f', jail.name]);
+      this.state.jails.splice(idx, 1);
+      this.addLog('PF BLOCK', 'JAILS', `bastille: destroyed jail "${jail.name}" (JID ${jid})`);
+      this.materializeAllArtifacts();
+      this.persist();
+      return { ok: true };
+    }
+
+    const ts = isoUtc();
+    switch (action) {
+      case 'start':
+      case 'resume':
+        this.tryNativeExec('bastille', ['start', jail.name]);
+        jail.state = 'Running';
+        jail.cpuPct = jail.cpuPct || 5.4;
+        jail.memUsedMb = jail.memUsedMb || Math.round(jail.memLimitMb * 0.22);
+        jail.logs.push(`[${ts}] [rc.subr] service ${jail.rcServiceName} started (VNET UP)`);
+        this.addLog('INFO', 'JAILS', `bastille: started jail "${jail.name}" (JID ${jid})`);
+        break;
+      case 'pause':
+        jail.state = 'Paused';
+        jail.cpuPct = 0;
+        jail.logs.push(`[${ts}] [rctl] Suspended process group for ${jail.name}`);
+        this.addLog('INFO', 'JAILS', `bastille: paused jail "${jail.name}" (JID ${jid})`);
+        break;
+      case 'stop':
+      case 'kill':
+        this.tryNativeExec('bastille', ['stop', jail.name]);
+        jail.state = 'Stopped';
+        jail.cpuPct = 0;
+        jail.memUsedMb = 0;
+        jail.logs.push(`[${ts}] [rc.subr] ${action === 'kill' ? 'SIGKILL sent' : 'Graceful /etc/rc.shutdown completed'}`);
+        this.addLog('NOTICE', 'JAILS', `bastille: ${action} executed on "${jail.name}" (JID ${jid})`);
+        break;
+      case 'restart':
+      case 'recreate':
+        this.tryNativeExec('bastille', ['restart', jail.name]);
+        jail.state = 'Running';
+        jail.cpuPct = Number((4.0 + Math.random() * 6).toFixed(1));
+        jail.memUsedMb = jail.memUsedMb || Math.round(jail.memLimitMb * 0.25);
+        jail.logs.push(`[${ts}] [daemon(8)] ${action} completed for /usr/local/etc/rc.d/${jail.rcServiceName}`);
+        this.addLog('NOTICE', 'JAILS', `service -j ${jail.name} ${jail.rcServiceName} ${action} -> OK`);
+        break;
+    }
+
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public bulkJailAction(
+    jids: number[],
+    action: 'start' | 'stop' | 'restart' | 'pause' | 'resume' | 'kill' | 'remove'
+  ): { ok: boolean; affected: number } {
+    let affected = 0;
+    for (const jid of jids) {
+      const r = this.performJailAction(jid, action);
+      if (r.ok) affected++;
+    }
+    return { ok: true, affected };
+  }
+
+  public duplicateJail(jid: number): { ok: boolean; jail?: JailRecord; error?: string } {
+    const src = this.state.jails.find((j) => j.jid === jid);
+    if (!src) return { ok: false, error: 'Source jail not found' };
+    return this.createCustomJail({
+      name: `${src.name}-clone-${Math.floor(Math.random() * 90 + 10)}`,
+      originImage: src.originImage,
+      baseTemplate: src.baseTemplate,
+      bridgeIface: src.vnet[0]?.bridge,
+      cpuLimitPct: src.cpuLimitPct,
+      memLimitMb: src.memLimitMb,
+      cmd: src.cmd,
+      restartPolicy: src.restartPolicy,
+      readOnlyRoot: src.readOnlyRoot,
+    });
+  }
+
+  public snapshotJail(jid: number): { ok: boolean; snapshotName?: string; error?: string } {
+    const jail = this.state.jails.find((j) => j.jid === jid);
+    if (!jail) return { ok: false, error: 'Jail not found' };
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const snapName = `${jail.zfsDataset}@snap-${stamp}`;
+    jail.snapshots.unshift({
+      id: `snap-${Date.now()}`,
+      name: snapName,
+      dataset: jail.zfsDataset,
+      createdAt: isoUtc(),
+      sizeMb: Math.max(14, Math.round(jail.memUsedMb * 0.08)),
+    });
+    jail.logs.push(`[${isoUtc()}] [zfs] Snapshot created: ${snapName}`);
+    this.addLog('ZFS SCRUB', 'JAILS', `zfs: created snapshot ${snapName}`);
+    this.persist();
+    return { ok: true, snapshotName: snapName };
+  }
+
+  public rollbackJailSnapshot(jid: number, snapshotName: string): { ok: boolean; error?: string } {
+    const jail = this.state.jails.find((j) => j.jid === jid);
+    if (!jail) return { ok: false, error: 'Jail not found' };
+    const matched = jail.snapshots.find((s) => s.name === snapshotName);
+    if (!matched) {
+      return { ok: false, error: 'Snapshot not found for this jail.' };
+    }
+    jail.logs.push(`[${isoUtc()}] [zfs] Rolled back ${jail.zfsDataset} to ${matched.name}`);
+    this.addLog('ZFS SCRUB', 'JAILS', `zfs: rolled back ${jail.zfsDataset} to ${matched.name}`);
+    this.persist();
+    return { ok: true };
+  }
+
+  public execCommand(jid: number | null, command: string): { output: string; clear?: boolean } {
+    const targetJail = jid !== null ? this.state.jails.find((j) => j.jid === jid) || null : null;
+    const res = executeBsdCommand(command, {
+      targetJail,
+      jails: this.state.jails,
+      bridges: this.state.bridges,
+      datasets: this.state.datasets,
+      pfRules: this.state.pfRules,
+    });
+    if (targetJail && command.trim() && !res.clear) {
+      const safeCmdLog = sanitizeSingleLine(command, 200);
+      targetJail.logs.push(`[${isoUtc()}] [jexec] # ${safeCmdLog}`);
+      this.persist();
+    }
+    return res;
+  }
+
+  // Stacks CRUD
+  public updateStack(
+    stackId: string,
+    rawYaml: string
+  ): { ok: boolean; errors?: string[]; stack?: ComposeStack } {
+    const stack = this.state.stacks.find((s) => s.id === stackId);
+    if (!stack) return { ok: false, errors: ['Stack not found'] };
+    const detected = detectSourceMode(rawYaml);
+    const stackMode: 'compose' | 'dockerfile-yaml' =
+      stack.sourceFormat || (detected === 'dockerfile-yaml' ? 'dockerfile-yaml' : 'compose');
+    const testRes = this.transpile(stackMode, rawYaml, stack.name);
+    if (!testRes.ok) return { ok: false, errors: testRes.errors };
+
+    // Remove old jails in stack and redeploy cleanly
+    this.state.jails = this.state.jails.filter((j) => !stack.jailJids.includes(j.jid));
+    this.state.stacks = this.state.stacks.filter((s) => s.id !== stackId);
+    return this.deployFromOci({
+      mode: stackMode,
+      source: rawYaml,
+      stackName: stack.name,
+      sourceType: stackMode,
+    });
+  }
+
+  public stackAction(stackId: string, action: 'start' | 'stop' | 'restart'): { ok: boolean; error?: string } {
+    const stack = this.state.stacks.find((s) => s.id === stackId);
+    if (!stack) return { ok: false, error: 'Stack not found' };
+    for (const jid of stack.jailJids) {
+      this.performJailAction(jid, action);
+    }
+    stack.status = action === 'stop' ? 'Stopped' : 'Active';
+    this.persist();
+    return { ok: true };
+  }
+
+  public deleteStack(stackId: string): { ok: boolean; error?: string } {
+    const stack = this.state.stacks.find((s) => s.id === stackId);
+    if (!stack) return { ok: false, error: 'Stack not found' };
+    this.state.jails = this.state.jails.filter((j) => !stack.jailJids.includes(j.jid));
+    this.state.stacks = this.state.stacks.filter((s) => s.id !== stackId);
+    this.addLog('PF BLOCK', 'JAILS', `bastille: tore down stack "${stack.name}" (${stack.jailJids.length} jails removed)`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public exportStackBundle(stackId: string): { ok: boolean; filename?: string; content?: string; error?: string } {
+    const stack = this.state.stacks.find((s) => s.id === stackId);
+    if (!stack) return { ok: false, error: 'Stack not found' };
+    const detected = detectSourceMode(stack.rawYaml);
+    const stackMode: 'compose' | 'dockerfile-yaml' =
+      stack.sourceFormat || (detected === 'dockerfile-yaml' ? 'dockerfile-yaml' : 'compose');
+    const res = this.transpile(stackMode, stack.rawYaml, stack.name);
+    const content = [
+      `#!/bin/sh`,
+      `# DaemonDeck FreeBSD Stack Bundle: ${stack.name}`,
+      `# Generated ${isoUtc()}`,
+      '',
+      '### [1] /etc/jail.conf.d/' + stack.name + '.conf',
+      res.combinedJailConf,
+      '',
+      '### [2] /usr/local/etc/rc.d/ (Jailed BSD daemon(8) scripts)',
+      res.combinedRcScripts,
+      '',
+      '### [3] /etc/fstab.* (ZFS + nullfs Storage Separation)',
+      res.combinedFstab,
+      '',
+      '### [4] /etc/pf.conf (VNET Bridge Isolation & Port Forward Rules)',
+      res.combinedPfRules,
+      '',
+      '### [5] ZFS + Bastille Provision Script',
+      res.zfsProvisionScript,
+    ].join('\n');
+    return { ok: true, filename: sanitizeFilename(`${stack.name}-freebsd-bundle.sh`, 'stack-freebsd-bundle.sh'), content };
+  }
+
+  // Networks (VNET Bridges)
+  public createNetwork(input: {
+    name: string;
+    subnet?: string;
+    internalOnly?: boolean;
+    mtu?: number;
+  }): { ok: boolean; bridge?: VnetBridge; error?: string } {
+    const clean = sanitizeJailId(input.name || '');
+    if (!input.name || clean.length < 2) return { ok: false, error: 'Network name is required.' };
+    const idx = this.state.bridges.length + 20;
+    const bridgeIface = `bridge${idx}`;
+    const subnet = input.subnet?.trim() || `10.240.${idx}.0/24`;
+    if (!isValidCidr(subnet)) {
+      return { ok: false, error: 'Invalid subnet CIDR (expected IPv4/mask such as 10.240.50.0/24).' };
+    }
+    const prefix = subnet.split('.').slice(0, 3).join('.');
+    const mtu = Math.max(576, Math.min(9000, Math.round(Number(input.mtu) || 1500)));
+    const bridge: VnetBridge = {
+      id: `vnet-${bridgeIface}-${Date.now()}`,
+      name: clean,
+      bridgeIface,
+      subnet,
+      gateway: `${prefix}.1`,
+      internalOnly: Boolean(input.internalOnly),
+      driver: input.internalOnly ? 'vnet-internal' : 'vnet-bridge',
+      mtu,
+    };
+    this.state.bridges.push(bridge);
+
+    const nextOrder = this.state.pfRules.reduce((m, r) => Math.max(m, r.order), 42) + 2;
+    if (bridge.internalOnly) {
+      this.state.pfRules.push({
+        id: `pf-net-${Date.now()}`,
+        order: nextOrder,
+        action: 'block',
+        direction: 'out',
+        iface: bridge.bridgeIface,
+        proto: 'all',
+        src: bridge.subnet,
+        dst: `! ${bridge.subnet}`,
+        port: '*',
+        comment: `Internal-only VNET isolation for ${bridge.name}`,
+        enabled: true,
+        hits: 0,
+      });
+    } else {
+      this.state.pfRules.push({
+        id: `pf-nat-${Date.now()}`,
+        order: nextOrder,
+        action: 'nat',
+        direction: 'nat',
+        iface: 'lagg0',
+        proto: 'all',
+        src: bridge.subnet,
+        dst: 'any',
+        port: '*',
+        comment: `Outbound NAT for VNET ${bridge.name} (${bridge.bridgeIface})`,
+        enabled: true,
+        hits: 0,
+      });
+    }
+
+    this.addLog('INFO', 'PF LOG', `vnet: created ${bridge.bridgeIface} "${bridge.name}" (${bridge.subnet}, ${bridge.internalOnly ? 'internal' : 'NAT'})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, bridge };
+  }
+
+  public deleteNetwork(id: string): { ok: boolean; error?: string } {
+    const bridge = this.state.bridges.find((b) => b.id === id);
+    if (!bridge) return { ok: false, error: 'Network bridge not found' };
+    const inUse = this.state.jails.some((j) => j.vnet.some((v) => v.bridge === bridge.bridgeIface));
+    if (inUse) {
+      return { ok: false, error: `Cannot delete ${bridge.bridgeIface}: active jails are still attached.` };
+    }
+    this.state.bridges = this.state.bridges.filter((b) => b.id !== id);
+    this.addLog('NOTICE', 'PF LOG', `vnet: destroyed bridge ${bridge.bridgeIface} (${bridge.name})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public attachJailToNetwork(networkId: string, jid: number): { ok: boolean; error?: string } {
+    const bridge = this.state.bridges.find((b) => b.id === networkId);
+    const jail = this.state.jails.find((j) => j.jid === jid);
+    if (!bridge || !jail) return { ok: false, error: 'Network or jail not found' };
+    if (jail.vnet.some((n) => n.bridge === bridge.bridgeIface)) {
+      return { ok: false, error: `Jail "${jail.name}" is already attached to ${bridge.bridgeIface}` };
+    }
+    const prefix = bridge.subnet.split('.').slice(0, 3).join('.');
+    const epairNum = 300 + Math.floor(Math.random() * 500);
+    const ip = `${prefix}.${50 + (jail.jid % 180)}`;
+    jail.vnet.push({
+      networkName: bridge.name,
+      bridge: bridge.bridgeIface,
+      epairHost: `epair${epairNum}a`,
+      epairJail: `epair${epairNum}b`,
+      ip,
+      subnet: bridge.subnet,
+      gateway: bridge.gateway,
+      internalOnly: bridge.internalOnly,
+    });
+    jail.logs.push(`[${isoUtc()}] [vnet] Attached epair${epairNum}b (${ip}) to ${bridge.bridgeIface}`);
+    this.addLog('INFO', 'JAILS', `vnet: attached jail "${jail.name}" to ${bridge.bridgeIface} (${ip})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public detachJailFromNetwork(networkId: string, jid: number): { ok: boolean; error?: string } {
+    const bridge = this.state.bridges.find((b) => b.id === networkId);
+    const jail = this.state.jails.find((j) => j.jid === jid);
+    if (!bridge || !jail) return { ok: false, error: 'Network or jail not found' };
+    if (jail.vnet.length <= 1) {
+      return { ok: false, error: 'A VNET jail must keep at least one network interface.' };
+    }
+    jail.vnet = jail.vnet.filter((n) => n.bridge !== bridge.bridgeIface);
+    this.addLog('NOTICE', 'JAILS', `vnet: detached jail "${jail.name}" from ${bridge.bridgeIface}`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  // Volumes (ZFS Datasets)
+  public createVolume(input: {
+    name: string;
+    compression?: 'lz4' | 'zstd' | 'off';
+    recordsize?: string;
+    quotaGb?: number;
+  }): { ok: boolean; dataset?: ZfsDataset; error?: string } {
+    const slug = sanitizeJailId(input.name || '');
+    if (!input.name || slug.length < 2) return { ok: false, error: 'Volume name is required.' };
+    const fullName = `${this.state.settings.zpool}/volumes/${slug}`;
+    if (this.state.datasets.some((d) => d.name === fullName)) {
+      return { ok: false, error: `ZFS dataset ${fullName} already exists.` };
+    }
+    const allowedComp = new Set(['lz4', 'zstd', 'off']);
+    const allowedRec = new Set(['4k', '8k', '16k', '32k', '64k', '128k', '256k', '512k', '1M']);
+    const compression: 'lz4' | 'zstd' | 'off' =
+      input.compression && allowedComp.has(input.compression) ? input.compression : 'lz4';
+    const recordsize = input.recordsize && allowedRec.has(input.recordsize) ? input.recordsize : '128k';
+    const ds: ZfsDataset = {
+      name: fullName,
+      mountpoint: `/${fullName}`,
+      usedGb: 0.01,
+      quotaGb: Math.max(1, Math.min(100000, Math.round(Number(input.quotaGb) || 50))),
+      compression,
+      recordsize,
+    };
+    this.state.datasets.unshift(ds);
+    this.addLog(
+      'ZFS SCRUB',
+      'DAEMONS',
+      `zfs: created dataset ${ds.name} (compression=${ds.compression}, recordsize=${ds.recordsize}, quota=${ds.quotaGb}G)`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, dataset: ds };
+  }
+
+  public deleteVolume(datasetName: string): { ok: boolean; error?: string } {
+    const inUse = this.state.jails.some(
+      (j) => j.zfsDataset === datasetName || j.volumes.some((v) => v.zfsDataset === datasetName)
+    );
+    if (inUse) {
+      return { ok: false, error: `Dataset ${datasetName} is currently mounted by an active jail.` };
+    }
+    this.state.datasets = this.state.datasets.filter((d) => d.name !== datasetName);
+    this.addLog('NOTICE', 'DAEMONS', `zfs: destroyed dataset ${datasetName}`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public snapshotVolume(datasetName: string): { ok: boolean; snapshotName: string } {
+    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+    const snap = `${datasetName}@manual-${stamp}`;
+    this.addLog('ZFS SCRUB', 'DAEMONS', `zfs: snapshot created ${snap}`);
+    this.persist();
+    return { ok: true, snapshotName: snap };
+  }
+
+  // Templates (Portainer Images)
+  public pullTemplate(input: {
+    name: string;
+    kind: 'freebsd-release' | 'linuxulator-abi' | 'oci-dockerfile';
+    dockerfile?: string;
+  }): { ok: boolean; template?: BaseTemplate; error?: string } {
+    if (!input.name?.trim()) return { ok: false, error: 'Template or image name is required.' };
+    let packages = ['ca_root_nss', 'pkg'];
+    if (input.kind === 'oci-dockerfile' && input.dockerfile?.trim()) {
+      const res = transpileDockerfile(input.dockerfile);
+      if (!res.ok) return { ok: false, error: res.errors.join(' ') };
+      packages = res.services[0]?.pkgInstalls.length ? res.services[0].pkgInstalls : packages;
+    }
+    const tpl: BaseTemplate = {
+      id: `tpl-${Date.now()}`,
+      name: input.name.trim(),
+      release:
+        input.kind === 'linuxulator-abi'
+          ? 'Linux 64-bit ABI (RL9)'
+          : this.state.settings.baseRelease,
+      kind: input.kind,
+      sizeMb: input.kind === 'freebsd-release' ? 324 : 418,
+      packages,
+      createdAt: isoUtc(),
+      sourceDockerfile: input.dockerfile,
+    };
+    this.state.templates.unshift(tpl);
+    this.addLog('INFO', 'JAILS', `bastille: pulled/built template "${tpl.name}" (${tpl.sizeMb} MB)`);
+    this.persist();
+    return { ok: true, template: tpl };
+  }
+
+  public deleteTemplate(id: string): { ok: boolean; error?: string } {
+    this.state.templates = this.state.templates.filter((t) => t.id !== id);
+    this.addLog('NOTICE', 'JAILS', `bastille: removed template ${id}`);
+    this.persist();
+    return { ok: true };
+  }
+
+  // PF Rules
+  public togglePfRule(id: string): { ok: boolean } {
+    const r = this.state.pfRules.find((x) => x.id === id);
+    if (r) {
+      r.enabled = !r.enabled;
+      this.addLog('INFO', 'PF LOG', `pfctl: rule @${r.order} ${r.enabled ? 'enabled' : 'disabled'} & /etc/pf.conf reloaded`);
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public addPfRule(input: Omit<PfRule, 'id' | 'hits' | 'order'>): { ok: boolean; rule?: PfRule; error?: string } {
+    const comment = sanitizeSingleLine(input.comment || '', 160);
+    if (!comment) return { ok: false, error: 'Comment is required for PF rule.' };
+    if (!isValidPfAction(String(input.action))) {
+      return { ok: false, error: 'Invalid PF action (allowed: pass, block, rdr pass, nat).' };
+    }
+    const direction = input.action === 'rdr pass' ? 'rdr' : input.action === 'nat' ? 'nat' : String(input.direction || 'in');
+    if (!isValidPfDirection(direction)) {
+      return { ok: false, error: 'Invalid PF direction (allowed: in, out, rdr, nat).' };
+    }
+    const iface = String(input.iface || '').trim();
+    if (!isValidIfaceName(iface)) {
+      return { ok: false, error: 'Invalid PF interface name.' };
+    }
+    const proto = String(input.proto || '').trim();
+    if (!isValidPfProto(proto)) {
+      return { ok: false, error: 'Invalid PF protocol (allowed: tcp, udp, icmp, all, any).' };
+    }
+    const src = String(input.src || '').trim();
+    const dst = String(input.dst || '').trim();
+    if (!isValidPfAddr(src) || !isValidPfAddr(dst)) {
+      return { ok: false, error: 'Invalid PF source or destination address/CIDR.' };
+    }
+    const port = String(input.port || '*').trim();
+    if (!isValidPfPort(port)) {
+      return { ok: false, error: 'Invalid PF port syntax (use *, 1-65535, host->jail, or start:end).' };
+    }
+
+    const nextOrder = this.state.pfRules.reduce((m, r) => Math.max(m, r.order), 42) + 5;
+    const rule: PfRule = {
+      action: input.action,
+      direction,
+      iface,
+      proto,
+      src,
+      dst,
+      port,
+      comment,
+      enabled: input.enabled !== false,
+      id: `pf-${Date.now()}`,
+      order: nextOrder,
+      hits: 0,
+    };
+    this.state.pfRules.push(rule);
+    this.addLog('PF BLOCK', 'PF LOG', `pfctl: added rule @${rule.order} ${rule.action} on ${rule.iface} (${rule.comment})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, rule };
+  }
+
+  public updatePfRule(
+    id: string,
+    patch: Partial<Pick<PfRule, 'order' | 'action' | 'direction' | 'iface' | 'proto' | 'src' | 'dst' | 'port' | 'comment' | 'enabled'>>
+  ): { ok: boolean; rule?: PfRule; error?: string } {
+    const rule = this.state.pfRules.find((r) => r.id === id);
+    if (!rule) return { ok: false, error: 'PF rule not found.' };
+    if (patch.comment !== undefined) {
+      const cleanComment = sanitizeSingleLine(patch.comment, 160);
+      if (!cleanComment) return { ok: false, error: 'Comment cannot be empty.' };
+      patch = { ...patch, comment: cleanComment };
+    }
+    if (patch.action !== undefined && !isValidPfAction(String(patch.action))) {
+      return { ok: false, error: 'Invalid PF action.' };
+    }
+    if (patch.direction !== undefined && !isValidPfDirection(String(patch.direction))) {
+      return { ok: false, error: 'Invalid PF direction.' };
+    }
+    if (patch.iface !== undefined && !isValidIfaceName(String(patch.iface))) {
+      return { ok: false, error: 'Invalid PF interface name.' };
+    }
+    if (patch.proto !== undefined && !isValidPfProto(String(patch.proto))) {
+      return { ok: false, error: 'Invalid PF protocol.' };
+    }
+    if (patch.src !== undefined && !isValidPfAddr(String(patch.src))) {
+      return { ok: false, error: 'Invalid PF source address/CIDR.' };
+    }
+    if (patch.dst !== undefined && !isValidPfAddr(String(patch.dst))) {
+      return { ok: false, error: 'Invalid PF destination address/CIDR.' };
+    }
+    if (patch.port !== undefined && !isValidPfPort(String(patch.port))) {
+      return { ok: false, error: 'Invalid PF port syntax.' };
+    }
+
+    if (patch.order !== undefined && Number.isFinite(Number(patch.order))) {
+      rule.order = Math.max(1, Math.min(9999, Math.round(Number(patch.order))));
+    }
+    if (patch.action) {
+      rule.action = patch.action;
+      if (patch.action === 'rdr pass') rule.direction = 'rdr';
+      else if (patch.action === 'nat') rule.direction = 'nat';
+      else if (patch.direction) rule.direction = patch.direction;
+    } else if (patch.direction) {
+      rule.direction = patch.direction;
+    }
+    if (patch.iface?.trim()) rule.iface = patch.iface.trim();
+    if (patch.proto) rule.proto = patch.proto;
+    if (patch.src?.trim()) rule.src = patch.src.trim();
+    if (patch.dst?.trim()) rule.dst = patch.dst.trim();
+    if (patch.port?.trim()) rule.port = patch.port.trim();
+    if (patch.comment?.trim()) rule.comment = patch.comment.trim();
+    if (typeof patch.enabled === 'boolean') rule.enabled = patch.enabled;
+
+    this.state.pfRules.sort((a, b) => a.order - b.order);
+    this.addLog('INFO', 'PF LOG', `pfctl: updated rule @${rule.order} (${rule.action} on ${rule.iface}) & reloaded /etc/pf.conf`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, rule };
+  }
+
+  public deletePfRule(id: string): { ok: boolean } {
+    this.state.pfRules = this.state.pfRules.filter((r) => r.id !== id);
+    this.addLog('NOTICE', 'PF LOG', `pfctl: deleted rule ${id} and reloaded /etc/pf.conf`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  // Built-in Nginx Proxy Manager (Domains -> Jails)
+  public addDomain(input: {
+    domain: string;
+    sourceMode: 'existing' | 'oci';
+    targetJailJid?: number;
+    upstreamPort?: number;
+    ociMode?: TranspilerMode;
+    ociSource?: string;
+    stackName?: string;
+    ssl?: boolean;
+    forceHttps?: boolean;
+    http2?: boolean;
+    websockets?: boolean;
+    basicAuthEnabled?: boolean;
+    basicAuthUser?: string;
+    basicAuthPassword?: string;
+  }): { ok: boolean; domain?: ProxyDomain; jails?: JailRecord[]; error?: string } {
+    const cleanDomain = (input.domain || '').trim().toLowerCase();
+    if (!isValidDomainName(cleanDomain)) {
+      return { ok: false, error: 'Enter a valid domain name (e.g. app.datacenter.internal).' };
+    }
+    if (input.upstreamPort !== undefined && !isValidPort(Number(input.upstreamPort))) {
+      return { ok: false, error: 'Upstream port must be an integer between 1 and 65535.' };
+    }
+    if (input.basicAuthEnabled && input.basicAuthUser?.trim() && !isValidAuthUser(input.basicAuthUser.trim())) {
+      return { ok: false, error: 'Basic auth username must be 1–64 alphanumeric/._- characters.' };
+    }
+    if (this.state.domains.some((d) => d.domain.toLowerCase() === cleanDomain)) {
+      return { ok: false, error: `Domain "${cleanDomain}" is already configured.` };
+    }
+
+    let targetJail: JailRecord | undefined;
+    let createdJails: JailRecord[] | undefined;
+
+    if (input.sourceMode === 'oci') {
+      const ociSource = (input.ociSource || '').trim();
+      if (!ociSource) {
+        return { ok: false, error: 'Paste a Dockerfile, docker-compose.yml, or docker-file.yaml to install with this domain.' };
+      }
+      const mode: TranspilerMode =
+        input.ociMode === 'dockerfile-yaml' || input.ociMode === 'compose' || input.ociMode === 'dockerfile'
+          ? input.ociMode
+          : detectSourceMode(ociSource);
+      const defaultSlug = cleanDomain.split('.')[0].replace(/[^a-z0-9-]/g, '-');
+      const deployRes = this.deployFromOci({
+        mode,
+        source: ociSource,
+        stackName: input.stackName?.trim() || defaultSlug,
+        bindMode: 'vnet',
+      });
+      if (!deployRes.ok || !deployRes.jails || deployRes.jails.length === 0) {
+        return { ok: false, error: deployRes.errors?.join('; ') || 'Failed to transpile and deploy Dockerfile/Compose.' };
+      }
+      createdJails = deployRes.jails;
+      targetJail = deployRes.jails[0];
+    } else {
+      targetJail = this.state.jails.find((j) => j.jid === Number(input.targetJailJid));
+      if (!targetJail) {
+        return { ok: false, error: 'Select an existing FreeBSD jail to route this domain to.' };
+      }
+    }
+
+    const upstreamIp = targetJail.vnet[0]?.ip || '10.240.0.10';
+    const upstreamPort =
+      input.upstreamPort !== undefined && isValidPort(Number(input.upstreamPort))
+        ? Number(input.upstreamPort)
+        : targetJail.ports[0]?.jailPort || 8080;
+
+    const authEnabled = Boolean(input.basicAuthEnabled);
+    const authUser = authEnabled ? input.basicAuthUser?.trim() || 'admin' : undefined;
+
+    const record: ProxyDomain = {
+      id: `dom-${Date.now()}`,
+      domain: cleanDomain,
+      targetJailJid: targetJail.jid,
+      targetJailName: targetJail.name,
+      upstreamIp,
+      upstreamPort,
+      ssl: input.ssl !== false,
+      forceHttps: input.forceHttps !== false,
+      http2: input.http2 !== false,
+      websockets: input.websockets !== false,
+      basicAuthEnabled: authEnabled,
+      basicAuthUser: authUser,
+      enabled: true,
+      createdAt: isoUtc(),
+    };
+
+    this.state.domains.unshift(record);
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `nginx-pm: routed ${record.domain} -> ${record.targetJailName} (${record.upstreamIp}:${record.upstreamPort}${record.ssl ? ', TLS' : ''}${record.basicAuthEnabled ? ', BasicAuth' : ''})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, domain: record, jails: createdJails };
+  }
+
+  public updateDomain(
+    id: string,
+    patch: {
+      domain?: string;
+      targetJailJid?: number;
+      upstreamPort?: number;
+      ssl?: boolean;
+      forceHttps?: boolean;
+      http2?: boolean;
+      websockets?: boolean;
+      basicAuthEnabled?: boolean;
+      basicAuthUser?: string;
+      enabled?: boolean;
+    }
+  ): { ok: boolean; domain?: ProxyDomain; error?: string } {
+    const rec = this.state.domains.find((d) => d.id === id);
+    if (!rec) return { ok: false, error: 'Domain route not found.' };
+
+    if (patch.domain !== undefined) {
+      const cleanDomain = patch.domain.trim().toLowerCase();
+      if (!isValidDomainName(cleanDomain)) {
+        return { ok: false, error: 'Invalid domain name.' };
+      }
+      if (this.state.domains.some((d) => d.id !== id && d.domain.toLowerCase() === cleanDomain)) {
+        return { ok: false, error: `Domain "${cleanDomain}" already exists.` };
+      }
+      rec.domain = cleanDomain;
+    }
+    if (patch.targetJailJid !== undefined) {
+      const jail = this.state.jails.find((j) => j.jid === Number(patch.targetJailJid));
+      if (jail) {
+        rec.targetJailJid = jail.jid;
+        rec.targetJailName = jail.name;
+        rec.upstreamIp = jail.vnet[0]?.ip || rec.upstreamIp;
+      }
+    }
+    if (patch.upstreamPort !== undefined) {
+      if (!isValidPort(Number(patch.upstreamPort))) {
+        return { ok: false, error: 'Upstream port must be an integer between 1 and 65535.' };
+      }
+      rec.upstreamPort = Number(patch.upstreamPort);
+    }
+    if (typeof patch.ssl === 'boolean') rec.ssl = patch.ssl;
+    if (typeof patch.forceHttps === 'boolean') rec.forceHttps = patch.forceHttps;
+    if (typeof patch.http2 === 'boolean') rec.http2 = patch.http2;
+    if (typeof patch.websockets === 'boolean') rec.websockets = patch.websockets;
+    if (typeof patch.basicAuthEnabled === 'boolean') {
+      if (patch.basicAuthEnabled && patch.basicAuthUser?.trim() && !isValidAuthUser(patch.basicAuthUser.trim())) {
+        return { ok: false, error: 'Basic auth username must be 1–64 alphanumeric/._- characters.' };
+      }
+      rec.basicAuthEnabled = patch.basicAuthEnabled;
+      rec.basicAuthUser = patch.basicAuthEnabled ? patch.basicAuthUser?.trim() || rec.basicAuthUser || 'admin' : undefined;
+    }
+    if (typeof patch.enabled === 'boolean') rec.enabled = patch.enabled;
+
+    this.addLog('INFO', 'DAEMONS', `nginx-pm: updated ${rec.domain} -> ${rec.targetJailName}:${rec.upstreamPort}`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, domain: rec };
+  }
+
+  public toggleDomain(id: string): { ok: boolean } {
+    const rec = this.state.domains.find((d) => d.id === id);
+    if (rec) {
+      rec.enabled = !rec.enabled;
+      this.addLog('INFO', 'DAEMONS', `nginx-pm: ${rec.enabled ? 'enabled' : 'disabled'} proxy host ${rec.domain}`);
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deleteDomain(id: string): { ok: boolean } {
+    const rec = this.state.domains.find((d) => d.id === id);
+    this.state.domains = this.state.domains.filter((d) => d.id !== id);
+    if (rec) {
+      this.addLog('NOTICE', 'DAEMONS', `nginx-pm: removed proxy host ${rec.domain} and reloaded nginx`);
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  // Daemons
+  public daemonAction(id: string, action: string): { ok: boolean; message: string } {
+    const d = this.state.daemons.find((x) => x.id === id);
+    if (!d) return { ok: false, message: 'Daemon not found' };
+    const verb = action === 'test' ? 'configtest' : action;
+    const msg = `rc.subr: service ${d.id} ${verb} -> OK (${d.name} ${d.version})`;
+    this.addLog('NOTICE', 'DAEMONS', msg);
+    this.persist();
+    return { ok: true, message: msg };
+  }
+
+  public checkAllDaemons(): { ok: boolean; message: string } {
+    const runningJails = this.state.jails.filter((j) => j.state === 'Running').length;
+    const msg = `rc.subr: verified ${this.state.daemons.length} host daemons and ${runningJails} jailed rc.d services — all nominal`;
+    this.addLog('INFO', 'DAEMONS', msg);
+    this.persist();
+    return { ok: true, message: msg };
+  }
+
+  // Environments (Portainer Endpoints)
+  public addEnvironment(input: {
+    name: string;
+    hostname: string;
+    endpointUrl: string;
+    freebsdRelease?: string;
+    zpool?: string;
+  }): { ok: boolean; env?: EnvironmentNode; error?: string } {
+    if (!input.name?.trim() || !input.hostname?.trim()) {
+      return { ok: false, error: 'Node name and hostname are required.' };
+    }
+    const env: EnvironmentNode = {
+      id: `env-${Date.now()}`,
+      name: sanitizeHostname(input.name),
+      hostname: input.hostname.trim(),
+      endpointUrl: input.endpointUrl?.trim() || `ssh://root@${input.hostname.trim()}:22/bastille`,
+      freebsdRelease: input.freebsdRelease?.trim() || '14.1-RELEASE-p2',
+      arch: 'amd64',
+      zpool: input.zpool?.trim() || 'zroot',
+      cpuModel: 'AMD EPYC 7402P',
+      cores: 8,
+      ramTotalGb: 32,
+      status: 'Online',
+      liveExec: false,
+    };
+    this.state.environments.push(env);
+    this.addLog('INFO', 'DAEMONS', `cluster: registered FreeBSD Bastille endpoint "${env.name}" (${env.endpointUrl})`);
+    this.persist();
+    return { ok: true, env };
+  }
+
+  public selectEnvironment(id: string): { ok: boolean; error?: string } {
+    const found = this.state.environments.find((e) => e.id === id);
+    if (!found) return { ok: false, error: 'Environment not found' };
+    this.state.activeEnvironmentId = id;
+    this.addLog('INFO', 'DAEMONS', `cluster: switched active control plane context to ${found.hostname}`);
+    this.persist();
+    return { ok: true };
+  }
+
+  public deleteEnvironment(id: string): { ok: boolean; error?: string } {
+    if (this.state.environments.length <= 1) {
+      return { ok: false, error: 'Cannot remove the last remaining FreeBSD host endpoint.' };
+    }
+    this.state.environments = this.state.environments.filter((e) => e.id !== id);
+    if (this.state.activeEnvironmentId === id) {
+      this.state.activeEnvironmentId = this.state.environments[0].id;
+    }
+    this.persist();
+    return { ok: true };
+  }
+
+  // Sessions, Users & Settings
+  public killSession(id: string): { ok: boolean } {
+    const s = this.state.sessions.find((x) => x.id === id);
+    this.state.sessions = this.state.sessions.filter((x) => x.id !== id);
+    if (s) {
+      this.addLog('PF BLOCK', 'DAEMONS', `pkill: terminated ${s.tty} session for ${s.user} (${s.fromIp})`);
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public runUserPolicy(summary: string): { ok: boolean } {
+    const safeSummary = sanitizeSingleLine(summary || 'Policy updated', 160);
+    this.addLog('INFO', 'DAEMONS', `pw/auth: ${safeSummary}`);
+    this.appendAuditEvent('pw/auth', safeSummary);
+    this.persist();
+    return { ok: true };
+  }
+
+  public updateSettings(next: Partial<HostSettings>): { ok: boolean; settings?: HostSettings; error?: string } {
+    const updated: HostSettings = { ...this.state.settings };
+    if (next.zpool !== undefined) {
+      const zp = String(next.zpool).trim();
+      if (!isValidZpoolName(zp)) {
+        return { ok: false, error: 'Invalid ZFS pool name.' };
+      }
+      updated.zpool = zp;
+    }
+    if (next.baseRelease !== undefined) {
+      const rel = String(next.baseRelease).trim();
+      if (!isValidReleaseName(rel)) {
+        return { ok: false, error: 'Invalid FreeBSD base release identifier.' };
+      }
+      updated.baseRelease = rel;
+    }
+    if (typeof next.linuxulatorEnabled === 'boolean') {
+      updated.linuxulatorEnabled = next.linuxulatorEnabled;
+    }
+    if (next.defaultPfPolicy !== undefined) {
+      if (next.defaultPfPolicy !== 'block-all-default' && next.defaultPfPolicy !== 'allow-outbound') {
+        return { ok: false, error: 'Invalid default PF policy.' };
+      }
+      updated.defaultPfPolicy = next.defaultPfPolicy;
+    }
+    if (typeof next.enforceRctl === 'boolean') {
+      updated.enforceRctl = next.enforceRctl;
+    }
+
+    this.state.settings = updated;
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `bastille.conf: updated host defaults (zpool=${this.state.settings.zpool}, release=${this.state.settings.baseRelease})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, settings: this.state.settings };
+  }
+}

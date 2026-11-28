@@ -1,0 +1,1035 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>DaemonDeck - FreeBSD Enterprise Server Control Panel</title>
+<!-- Material Symbols Outlined Font -->
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<!-- Inter Google Font -->
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;900&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary": "#00344d",
+            "error-container": "#93000a",
+            "surface-container-highest": "#31353e",
+            "on-background": "#dfe2ee",
+            "on-surface-variant": "#e5bdbe",
+            "outline": "#ac8889",
+            "surface-bright": "#353942",
+            "on-tertiary-container": "#eefff3",
+            "on-secondary-fixed-variant": "#004c6e",
+            "surface-container-high": "#262a33",
+            "outline-variant": "#5c3f40",
+            "secondary": "#89ceff",
+            "surface-container": "#1c2028",
+            "primary-fixed": "#ffdada",
+            "tertiary-fixed-dim": "#4edea3",
+            "on-tertiary": "#003824",
+            "on-tertiary-fixed-variant": "#005236",
+            "surface-container-lowest": "#0a0e16",
+            "tertiary": "#4edea3",
+            "on-secondary-fixed": "#001e2f",
+            "inverse-on-surface": "#2c3039",
+            "on-primary-fixed-variant": "#920028",
+            "primary": "#ffb3b6",
+            "on-primary-fixed": "#40000c",
+            "error": "#ffb4ab",
+            "secondary-fixed-dim": "#89ceff",
+            "surface-dim": "#0f131c",
+            "on-surface": "#dfe2ee",
+            "tertiary-fixed": "#6ffbbe",
+            "surface": "#0f131c",
+            "inverse-surface": "#dfe2ee",
+            "surface-variant": "#31353e",
+            "primary-container": "#e11d48",
+            "on-primary-container": "#fffaf9",
+            "background": "#0f131c",
+            "on-error-container": "#ffdad6",
+            "primary-fixed-dim": "#ffb3b6",
+            "inverse-primary": "#be0037",
+            "secondary-container": "#00a2e6",
+            "surface-tint": "#ffb3b6",
+            "on-secondary-container": "#00344e",
+            "tertiary-container": "#00845a",
+            "surface-container-low": "#181c24",
+            "on-tertiary-fixed": "#002113",
+            "on-error": "#690005",
+            "secondary-fixed": "#c9e6ff",
+            "on-primary": "#68001a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "gutter-tablet": "1rem",
+            "space-xl": "1.5rem",
+            "margin": "0.75rem",
+            "margin-tablet": "1.25rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "margin-desktop": "1.5rem",
+            "space-md": "0.75rem",
+            "gutter-desktop": "1rem"
+          },
+          "fontFamily": {
+            "body-md": ["Inter"],
+            "body-lg": ["Inter"],
+            "code-sm": ["monospace"],
+            "headline-lg-mobile": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "code-md": ["monospace"],
+            "label-sm": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "body-md": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "400" }],
+            "body-lg": ["0.9375rem", { "lineHeight": "1.375rem", "fontWeight": "400" }],
+            "code-sm": ["0.6875rem", { "lineHeight": "1rem", "fontWeight": "500" }],
+            "headline-lg-mobile": ["1.375rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "headline-lg": ["1.75rem", { "lineHeight": "2.25rem", "letterSpacing": "-0.025em", "fontWeight": "700" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.75rem", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["0.75rem", { "lineHeight": "1rem", "letterSpacing": "0.05em", "fontWeight": "600" }],
+            "body-sm": ["0.75rem", { "lineHeight": "1rem", "fontWeight": "400" }],
+            "code-md": ["0.8125rem", { "lineHeight": "1.25rem", "fontWeight": "500" }],
+            "label-sm": ["0.6875rem", { "lineHeight": "0.875rem", "letterSpacing": "0.06em", "fontWeight": "600" }],
+            "headline-sm": ["1rem", { "lineHeight": "1.5rem", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-family: 'Material Symbols Outlined';
+      font-weight: normal;
+      font-style: normal;
+      font-size: 1.125rem;
+      line-height: 1;
+      display: inline-block;
+      white-space: nowrap;
+      word-wrap: normal;
+      direction: ltr;
+      -webkit-font-feature-settings: 'liga';
+      -webkit-font-smoothing: antialiased;
+    }
+    /* Custom scrollbar for high density terminal feel */
+    ::-webkit-scrollbar {
+      width: 4px;
+      height: 4px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0a0e16;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #31353e;
+      border-radius: 2px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #5c3f40;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface antialiased font-body-md min-h-screen flex selection:bg-primary-container selection:text-on-primary-container">
+<!-- ==================== SHARED COMPONENT: SideNavBar ==================== -->
+<aside class="fixed left-0 top-0 bottom-0 z-50 flex flex-col justify-between w-60 h-screen border-r border-outline-variant bg-surface-container-lowest">
+<!-- Brand / Daemon Header -->
+<div class="p-space-md border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<!-- BSD Beastie Horn Icon Emblem -->
+<div class="w-8 h-8 rounded bg-primary-container flex items-center justify-center text-on-primary-container shadow-sm border border-outline-variant">
+<span class="material-symbols-outlined text-lg leading-none" data-icon="terminal">terminal</span>
+</div>
+<div>
+<div class="font-headline-sm text-headline-sm font-black text-on-surface tracking-wider">DaemonDeck</div>
+<div class="font-code-sm text-code-sm text-on-surface-variant flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+            14.1-RELEASE-p2
+          </div>
+</div>
+</div>
+<span class="text-secondary text-xs font-code-sm px-1 py-0.5 rounded bg-surface-container border border-outline-variant">amd64</span>
+</div>
+<!-- Navigation Tab List -->
+<nav class="flex-1 overflow-y-auto py-space-sm space-y-0.5">
+<!-- Active Tab: Overview -->
+<a class="bg-surface-container-high text-secondary border-l-2 border-primary-container px-space-md py-space-xs font-semibold flex items-center gap-space-sm hover:bg-surface-container transition-colors duration-100" href="#">
+<span class="material-symbols-outlined" data-icon="dashboard">dashboard</span>
+<span class="font-label-md text-label-md tracking-wider">Overview</span>
+</a>
+<!-- Inactive Tabs -->
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="view_in_ar">view_in_ar</span>
+<span class="font-label-md text-label-md">Jails &amp; Bastille</span>
+<span class="ml-auto text-[10px] font-code-sm px-1 rounded bg-surface-container-highest text-secondary">6</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="dns">dns</span>
+<span class="font-label-md text-label-md">Web Services</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="database">database</span>
+<span class="font-label-md text-label-md">Databases</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="swap_horiz">swap_horiz</span>
+<span class="font-label-md text-label-md">Core Protocols</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="shield">shield</span>
+<span class="font-label-md text-label-md">System &amp; PF</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container hover:text-on-surface transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="monitoring">monitoring</span>
+<span class="font-label-md text-label-md">Observability</span>
+</a>
+<!-- Quick Action CTA from JSON -->
+<div class="px-space-md pt-space-md">
+<button class="w-full h-8 px-space-sm bg-primary-container text-on-primary-container hover:bg-inverse-primary transition-colors font-label-sm text-label-sm rounded flex items-center justify-center gap-1.5 shadow-sm border border-outline-variant">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span>Import Dockerfile</span>
+</button>
+</div>
+</nav>
+<!-- SideNav Footer -->
+<div class="border-t border-outline-variant p-space-sm space-y-0.5 bg-surface-container-low">
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="settings">settings</span>
+<span class="font-label-md text-label-md">Settings</span>
+</a>
+<a class="text-on-surface px-space-md py-space-xs font-normal border-l-2 border-transparent flex items-center gap-space-sm hover:bg-surface-container transition-colors duration-100" href="#">
+<span class="material-symbols-outlined text-on-surface-variant" data-icon="terminal">terminal</span>
+<span class="font-label-md text-label-md">Root Terminal</span>
+</a>
+</div>
+</aside>
+<!-- ==================== MAIN CONTENT WRAPPER ==================== -->
+<div class="flex-1 ml-60 flex flex-col min-w-0">
+<!-- ==================== SHARED COMPONENT: TopNavBar ==================== -->
+<header class="fixed top-0 left-60 right-0 z-40 flex items-center justify-between px-space-lg h-11 bg-surface-container-low border-b border-outline-variant">
+<!-- Search Bar & Node Context -->
+<div class="flex items-center gap-space-md flex-1 max-w-xl">
+<div class="flex items-center gap-2">
+<span class="font-headline-sm text-headline-sm font-bold text-on-surface tracking-tight uppercase">DaemonDeck</span>
+<span class="text-outline text-xs">/</span>
+<span class="font-code-sm text-code-sm text-secondary flex items-center gap-1 bg-surface-container px-2 py-0.5 rounded border border-outline-variant">
+<span class="w-2 h-2 rounded-full bg-tertiary animate-pulse"></span>
+            bsd-prod-node01.datacenter.internal
+          </span>
+</div>
+<div class="relative flex-1">
+<span class="absolute inset-y-0 left-0 flex items-center pl-2 pointer-events-none text-on-surface-variant">
+<span class="material-symbols-outlined text-sm" data-icon="search">search</span>
+</span>
+<input class="w-full h-7 pl-8 pr-3 bg-surface-container-lowest border border-outline-variant rounded font-code-sm text-code-sm text-on-surface placeholder:text-surface-bright focus:outline-none focus:ring-1 focus:ring-secondary" placeholder="Search Jails, daemons, IP, or zfs datasets (Ctrl+K)..." type="text"/>
+</div>
+</div>
+<!-- Trailing Status & Actions from JSON & Style Guidance -->
+<div class="flex items-center gap-space-sm">
+<div class="hidden xl:flex items-center gap-3 text-xs font-code-sm text-on-surface-variant mr-2">
+<span>Uptime: <strong class="text-on-surface font-semibold">48d 14h 22m</strong></span>
+<span class="text-outline">|</span>
+<span>Load: <strong class="text-secondary font-semibold">0.42 0.38 0.29</strong></span>
+<span class="text-outline">|</span>
+<span>ARC: <strong class="text-tertiary font-semibold">18.4GB/32GB (94%)</strong></span>
+</div>
+<div class="flex items-center gap-1 border-l border-outline-variant pl-2">
+<button class="h-7 px-2 bg-surface-container text-on-surface border border-outline-variant rounded font-label-sm text-label-sm hover:bg-surface-container-highest transition-colors flex items-center gap-1" title="Root Console">
+<span class="material-symbols-outlined text-sm" data-icon="terminal">terminal</span>
+<span class="hidden sm:inline">Terminal Console</span>
+</button>
+<button class="h-7 px-2 bg-primary-container text-on-primary-container rounded font-label-sm text-label-sm hover:bg-inverse-primary transition-colors flex items-center gap-1" title="Emergency Power Action">
+<span class="material-symbols-outlined text-sm" data-icon="restart_alt">restart_alt</span>
+<span>Emergency Reboot</span>
+</button>
+<button class="p-1 text-on-surface-variant hover:text-on-surface hover:bg-surface-container rounded transition-colors" title="Notifications">
+<span class="material-symbols-outlined text-sm" data-icon="notifications">notifications</span>
+</button>
+<button class="p-1 text-on-surface-variant hover:text-on-surface hover:bg-surface-container rounded transition-colors" title="Documentation &amp; Help">
+<span class="material-symbols-outlined text-sm" data-icon="help">help</span>
+</button>
+</div>
+<!-- Operator Avatar -->
+<div class="flex items-center gap-1.5 pl-2 border-l border-outline-variant">
+<img class="w-6 h-6 rounded border border-outline-variant object-cover" data-alt="Technical close-up portrait of a senior system administrator in a dim server room illuminated by cyan and crimson diagnostic LEDs with wireframe terminal overlay" src="https://lh3.googleusercontent.com/aida-public/AB6AXuANcBkgD0s-4EvpEPemOvKYARVKwpo5JyDHgxbN3gK-yiwZwnd_S_4NfJsuhYipqYwN-_dN0rQEwqCj8rjbaiTXMiFJqas05HeUgewkOOjhDFfOMgzCrZxZRBxZZDD_CbcZGljZuBFgNvhCr0F0mhJh3X-0lxY-Oh1pJdVogDr5ACAHnBh4FdyY2l-4xXApKdCevQlpHRuDvdZCupbahHyuFmDsyglx6wGNuiLx33Fbz-gE_cjXwZ7F"/>
+<span class="font-code-sm text-code-sm text-on-surface">root@node01</span>
+</div>
+</div>
+</header>
+<!-- ==================== SUB-HEADER / SYSTEM QUICK ACTIONS ==================== -->
+<div class="mt-11 px-space-lg py-space-sm bg-surface-container border-b border-outline-variant flex flex-wrap items-center justify-between gap-space-sm">
+<div class="flex items-center gap-4 text-xs font-code-sm text-on-surface">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary text-sm" data-icon="memory">memory</span>
+<span>EPYC 7402P (8 Cores active)</span>
+<span class="text-tertiary font-semibold">18%</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="storage">storage</span>
+<span>ZPool 'zroot' ONLINE (RAID-Z2)</span>
+<span class="text-on-surface-variant">4.2TB / 12TB (1.82x lz4)</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary text-sm" data-icon="shield">shield</span>
+<span>PF Firewall: <strong class="text-tertiary">Enforcing (0 drops/s)</strong></span>
+</div>
+</div>
+<div class="flex items-center gap-space-xs">
+<button class="h-6 px-space-sm bg-surface-container-high hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="terminal">terminal</span>
+          Launch Root Terminal
+        </button>
+<button class="h-6 px-space-sm bg-surface-container-high hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="view_in_ar">view_in_ar</span>
+          Bastille/Jail Wizard
+        </button>
+<button class="h-6 px-space-sm bg-primary-container text-on-primary-container hover:bg-inverse-primary rounded font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="code">code</span>
+          Import Dockerfile
+        </button>
+<button class="h-6 px-space-sm bg-surface-container-high hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-code-sm flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="security">security</span>
+          PF Firewall Rules
+        </button>
+</div>
+</div>
+<!-- ==================== MAIN TELEMETRY & WORKSPACE CANVAS ==================== -->
+<main class="flex-1 p-space-lg space-y-space-lg overflow-y-auto bg-surface-dim">
+<!-- ==================== HERO FEATURE: DOCKERFILE TO FREEBSD JAIL TRANSLATOR & MANAGER ==================== -->
+<section class="bg-surface-container-low border border-outline-variant rounded p-space-md relative overflow-hidden shadow-sm">
+<!-- Accent top border -->
+<div class="absolute top-0 left-0 right-0 h-0.5 bg-gradient-to-r from-primary-container via-secondary to-tertiary"></div>
+<div class="flex flex-col lg:flex-row lg:items-center justify-between pb-space-sm border-b border-outline-variant gap-space-sm">
+<div>
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="view_in_ar">view_in_ar</span>
+<h2 class="font-headline-sm text-headline-sm font-bold text-on-surface tracking-tight">
+                Dockerfile Jail Engine <span class="text-on-surface-variant font-normal text-xs ml-2 font-code-sm">(OCI-to-FreeBSD Jail Translator &amp; Bastille Runtime)</span>
+</h2>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
+              Automated transpiler converting Dockerfile directives (<code class="text-secondary font-code-sm">FROM</code>, <code class="text-secondary font-code-sm">RUN</code>, <code class="text-secondary font-code-sm">COPY</code>, <code class="text-secondary font-code-sm">EXPOSE</code>) into native FreeBSD VNET Jails with ZFS snapshot isolation and rctl limits.
+            </p>
+</div>
+<div class="flex items-center gap-2">
+<span class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-secondary/10 border border-secondary/30 text-secondary font-code-sm text-code-sm">
+<span class="material-symbols-outlined text-xs" data-icon="bolt">bolt</span>
+              Linuxulator 64-bit ABI: ACTIVE
+            </span>
+<span class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-tertiary/10 border border-tertiary/30 text-tertiary font-code-sm text-code-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+              Bastille Daemon v0.10.2024
+            </span>
+</div>
+</div>
+<!-- Translator Parser Interactive Box -->
+<div class="grid grid-cols-1 xl:grid-cols-12 gap-space-md my-space-md">
+<!-- Input Dockerfile Specimen -->
+<div class="xl:col-span-5 bg-surface-container-lowest border border-outline-variant rounded p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1 mb-2">
+<span class="font-label-sm text-label-sm text-on-surface-variant flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="description">description</span>
+                DOCKERFILE PARSER INPUT
+              </span>
+<span class="font-code-sm text-[10px] text-secondary bg-surface-container px-1 py-0.5 rounded border border-outline-variant">source: repository/api/Dockerfile</span>
+</div>
+<pre class="font-code-sm text-code-sm text-on-surface bg-surface-container-low p-2 rounded border border-outline-variant overflow-x-auto leading-relaxed"><span class="text-secondary font-semibold">FROM</span> alpine:3.19
+<span class="text-secondary font-semibold">LABEL</span> maintainer="sre@datacenter.internal"
+<span class="text-secondary font-semibold">RUN</span> apk add --no-cache nodejs npm postgresql-client
+<span class="text-secondary font-semibold">WORKDIR</span> /app
+<span class="text-secondary font-semibold">COPY</span> package*.json ./
+<span class="text-secondary font-semibold">EXPOSE</span> 8080/tcp
+<span class="text-secondary font-semibold">CMD</span> ["npm", "run", "start:prod"]</pre>
+<div class="mt-2 flex items-center justify-between text-xs text-on-surface-variant">
+<span>Parser: <strong class="text-tertiary">Strict POSIX mode</strong></span>
+<button class="h-6 px-2 bg-surface-container-high hover:bg-surface-container-highest text-secondary border border-outline-variant rounded font-code-sm text-xs flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="sync">sync</span>
+                Re-Transpile Syntax
+              </button>
+</div>
+</div>
+<!-- Translation Arrow / Middle Telemetry -->
+<div class="xl:col-span-2 flex flex-col items-center justify-center py-2 px-1 text-center bg-surface-container rounded border border-outline-variant/60">
+<div class="w-8 h-8 rounded-full bg-primary-container text-on-primary-container flex items-center justify-center mb-1">
+<span class="material-symbols-outlined text-sm" data-icon="swap_horiz">swap_horiz</span>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface font-bold">Transpiler Core</span>
+<span class="font-code-sm text-[10px] text-on-surface-variant mt-0.5">AST Rewrite -&gt; bastille.conf</span>
+<div class="w-full border-t border-outline-variant my-2"></div>
+<div class="text-[10px] font-code-sm text-left w-full space-y-1 px-1">
+<div class="text-tertiary flex items-center justify-between">
+<span>VNET epair</span>
+<span>Configured</span>
+</div>
+<div class="text-secondary flex items-center justify-between">
+<span>ZFS lz4</span>
+<span>Sandbox OK</span>
+</div>
+<div class="text-primary flex items-center justify-between">
+<span>rctl bounds</span>
+<span>Enforced</span>
+</div>
+</div>
+</div>
+<!-- Generated FreeBSD Jail Manifest Result -->
+<div class="xl:col-span-5 bg-surface-container-lowest border border-outline-variant rounded p-space-sm flex flex-col justify-between">
+<div class="flex items-center justify-between border-b border-outline-variant pb-1 mb-2">
+<span class="font-label-sm text-label-sm text-tertiary flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="code">code</span>
+                NATIVE FREEBSD JAIL TARGET SPEC
+              </span>
+<span class="font-code-sm text-[10px] text-tertiary bg-surface-container px-1 py-0.5 rounded border border-outline-variant">jail: /zroot/jails/web-api-node</span>
+</div>
+<pre class="font-code-sm text-code-sm text-on-surface bg-surface-container-low p-2 rounded border border-outline-variant overflow-x-auto leading-relaxed"><span class="text-on-surface-variant"># Bastille / jail.conf mapped automatically</span>
+<span class="text-secondary font-semibold">web_api_node</span> {
+  host.hostname = "web-api-node.datacenter.internal";
+  path = "/zroot/jails/web-api-node/root";
+  vnet = "new"; vnet.interface = "epair0b";
+  mount.fstab = "/etc/fstab.web_api_node";
+  exec.start = "/bin/sh /etc/rc";
+  <span class="text-tertiary">rctl.pcpu</span> = "200%";  <span class="text-on-surface-variant"># 2 dedicated EPYC cores</span>
+  <span class="text-tertiary">rctl.memoryuse</span> = "4096M";
+}</pre>
+<div class="mt-2 flex items-center justify-between text-xs">
+<span class="text-on-surface-variant">Status: <strong class="text-tertiary">Compiled &amp; Provisioned</strong></span>
+<button class="h-6 px-2 bg-primary-container hover:bg-inverse-primary text-on-primary-container rounded font-code-sm text-xs flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="play_arrow">play_arrow</span>
+                Spawn Isolated Jail
+              </button>
+</div>
+</div>
+</div>
+<!-- Translated Active Jails Table -->
+<div class="overflow-x-auto border border-outline-variant rounded bg-surface-container-lowest">
+<table class="w-full text-left font-body-sm text-body-sm border-collapse">
+<thead>
+<tr class="h-8 bg-surface-container-low border-b border-outline-variant font-label-sm text-label-sm text-on-surface-variant uppercase">
+<th class="px-3 py-1 font-semibold">JID</th>
+<th class="px-3 py-1 font-semibold">Jail Identifier</th>
+<th class="px-3 py-1 font-semibold">VNET / Bridge IP</th>
+<th class="px-3 py-1 font-semibold">Dockerfile Origin Badge</th>
+<th class="px-3 py-1 font-semibold text-right">CPU (rctl)</th>
+<th class="px-3 py-1 font-semibold text-right">Memory Quota</th>
+<th class="px-3 py-1 font-semibold">Base Template</th>
+<th class="px-3 py-1 font-semibold">State</th>
+<th class="px-3 py-1 font-semibold text-right">Actions</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-surface-container">
+<!-- Row 1: web-api-node -->
+<tr class="h-9 hover:bg-surface-container/60 transition-colors">
+<td class="px-3 py-1 font-code-sm text-code-sm font-semibold text-secondary">#101</td>
+<td class="px-3 py-1 font-code-sm text-code-sm font-bold text-on-surface flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  web-api-node
+                </td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">
+                  10.240.0.12 <span class="text-[10px] text-outline">(epair101a)</span>
+</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-code-sm border border-dashed border-secondary bg-secondary/10 text-secondary">
+<span class="material-symbols-outlined text-[12px]" data-icon="description">description</span>
+                    node:20-alpine
+                  </span>
+</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">14.2% / 200%</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">1.18 GB / 4 GB</td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">14.1-RELEASE-base</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold bg-tertiary/15 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                    Running
+                  </span>
+</td>
+<td class="px-3 py-1 text-right space-x-1">
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-secondary border border-outline-variant rounded font-code-sm text-[11px]" title="Console attach">jexec</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-[11px]" title="ZFS Snapshot">snap</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface-variant border border-outline-variant rounded font-code-sm text-[11px]" title="Restart">restart</button>
+</td>
+</tr>
+<!-- Row 2: redis-cache -->
+<tr class="h-9 hover:bg-surface-container/60 transition-colors">
+<td class="px-3 py-1 font-code-sm text-code-sm font-semibold text-secondary">#104</td>
+<td class="px-3 py-1 font-code-sm text-code-sm font-bold text-on-surface flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  redis-cache
+                </td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">
+                  10.240.0.18 <span class="text-[10px] text-outline">(epair104a)</span>
+</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-code-sm border border-dashed border-secondary bg-secondary/10 text-secondary">
+<span class="material-symbols-outlined text-[12px]" data-icon="description">description</span>
+                    redis:7.2-bookworm
+                  </span>
+</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">2.4% / 100%</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">512 MB / 2 GB</td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">linuxulator-c7</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold bg-tertiary/15 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                    Running
+                  </span>
+</td>
+<td class="px-3 py-1 text-right space-x-1">
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-secondary border border-outline-variant rounded font-code-sm text-[11px]">jexec</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-[11px]">snap</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface-variant border border-outline-variant rounded font-code-sm text-[11px]">restart</button>
+</td>
+</tr>
+<!-- Row 3: go-worker-indexer -->
+<tr class="h-9 hover:bg-surface-container/60 transition-colors">
+<td class="px-3 py-1 font-code-sm text-code-sm font-semibold text-secondary">#108</td>
+<td class="px-3 py-1 font-code-sm text-code-sm font-bold text-on-surface flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  go-worker-indexer
+                </td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">
+                  10.240.0.22 <span class="text-[10px] text-outline">(epair108a)</span>
+</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-code-sm border border-dashed border-secondary bg-secondary/10 text-secondary">
+<span class="material-symbols-outlined text-[12px]" data-icon="description">description</span>
+                    golang:1.22-scratch
+                  </span>
+</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">38.9% / 400%</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface">2.41 GB / 8 GB</td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">14.1-RELEASE-base</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold bg-tertiary/15 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                    Running
+                  </span>
+</td>
+<td class="px-3 py-1 text-right space-x-1">
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-secondary border border-outline-variant rounded font-code-sm text-[11px]">jexec</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-[11px]">snap</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface-variant border border-outline-variant rounded font-code-sm text-[11px]">restart</button>
+</td>
+</tr>
+<!-- Row 4: grafana-telemetry (Paused) -->
+<tr class="h-9 hover:bg-surface-container/60 transition-colors">
+<td class="px-3 py-1 font-code-sm text-code-sm font-semibold text-on-surface-variant">#110</td>
+<td class="px-3 py-1 font-code-sm text-code-sm font-bold text-on-surface-variant flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+                  grafana-telemetry
+                </td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">
+                  10.240.0.30 <span class="text-[10px] text-outline">(epair110a)</span>
+</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-code-sm border border-dashed border-outline-variant bg-surface-container text-on-surface-variant">
+<span class="material-symbols-outlined text-[12px]" data-icon="description">description</span>
+                    grafana/grafana:10.4
+                  </span>
+</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface-variant">0.0% / 100%</td>
+<td class="px-3 py-1 text-right font-code-sm text-code-sm tabular-nums text-on-surface-variant">0 MB / 1 GB</td>
+<td class="px-3 py-1 font-code-sm text-code-sm text-on-surface-variant">14.1-RELEASE-base</td>
+<td class="px-3 py-1">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold bg-surface-container-highest text-on-surface-variant border border-outline-variant">
+<span class="w-1.5 h-1.5 rounded-full bg-outline"></span>
+                    Paused
+                  </span>
+</td>
+<td class="px-3 py-1 text-right space-x-1">
+<button class="h-6 px-1.5 bg-tertiary-container hover:bg-tertiary text-on-tertiary-container hover:text-on-tertiary rounded font-code-sm text-[11px]">resume</button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded font-code-sm text-[11px]">snap</button>
+<button class="h-6 px-1.5 border border-primary-container text-error hover:bg-primary-container hover:text-on-primary-container rounded font-code-sm text-[11px]">destroy</button>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<!-- ==================== TELEMETRY GRID: HARDWARE, ARC, ZFS, & NET ==================== -->
+<section class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-space-md">
+<!-- CPU Gauge & Cores -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary" data-icon="memory">memory</span>
+              CPU LOAD &amp; CORES
+            </span>
+<span class="text-xs font-code-sm text-secondary bg-surface-container px-1 rounded border border-outline-variant">8 Cores EPYC</span>
+</div>
+<div class="my-space-sm flex items-end justify-between">
+<div>
+<div class="font-headline-lg text-headline-lg font-bold text-on-surface tabular-nums">18.4%</div>
+<div class="font-code-sm text-code-sm text-on-surface-variant">Load avg: 0.42, 0.38, 0.29</div>
+</div>
+<!-- CPU Micro Sparkline -->
+<div class="h-8 w-24 flex items-end gap-1 pb-1">
+<span class="w-2 bg-secondary/30 h-3 rounded-t-xs"></span>
+<span class="w-2 bg-secondary/40 h-4 rounded-t-xs"></span>
+<span class="w-2 bg-secondary/60 h-2 rounded-t-xs"></span>
+<span class="w-2 bg-secondary/50 h-5 rounded-t-xs"></span>
+<span class="w-2 bg-secondary/80 h-4 rounded-t-xs"></span>
+<span class="w-2 bg-secondary h-6 rounded-t-xs"></span>
+<span class="w-2 bg-primary-container h-8 rounded-t-xs"></span>
+</div>
+</div>
+<div class="w-full bg-surface-container rounded-xs h-1.5 overflow-hidden flex">
+<div class="bg-primary-container h-full" style="width: 18.4%"></div>
+<div class="bg-surface-container-highest h-full flex-1"></div>
+</div>
+<div class="flex justify-between text-[11px] font-code-sm text-on-surface-variant mt-1.5">
+<span>Kernel: 4.1%</span>
+<span>User: 13.2%</span>
+<span>Interrupt: 1.1%</span>
+</div>
+</div>
+<!-- ZFS ARC Cache & Memory Breakdown -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant flex items-center gap-1.5">
+<span class="material-symbols-outlined text-tertiary" data-icon="storage">storage</span>
+              ZFS ARC &amp; RAM
+            </span>
+<span class="text-xs font-code-sm text-tertiary bg-tertiary/10 px-1 rounded border border-tertiary/30">94.1% Hit Rate</span>
+</div>
+<div class="my-space-sm">
+<div class="flex items-baseline gap-2">
+<div class="font-headline-lg text-headline-lg font-bold text-on-surface tabular-nums">18.4 <span class="text-xs font-normal text-on-surface-variant">GB ARC</span></div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">/ 32 GB Max</span>
+</div>
+<div class="font-code-sm text-[11px] text-tertiary">MFU: 11.2GB | MRU: 6.8GB | Ghost: 412MB</div>
+</div>
+<!-- Memory Segmented Bar -->
+<div class="w-full bg-surface-container rounded-xs h-2 overflow-hidden flex gap-0.5">
+<div class="bg-tertiary h-full" style="width: 58%" title="ARC: 18.4GB"></div>
+<div class="bg-secondary h-full" style="width: 22%" title="Active: 7.1GB"></div>
+<div class="bg-primary-container h-full" style="width: 12%" title="Wired: 3.8GB"></div>
+<div class="bg-surface-container-highest h-full flex-1" title="Free: 2.7GB"></div>
+</div>
+<div class="flex justify-between text-[10px] font-code-sm text-on-surface-variant mt-1.5">
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>ARC</span>
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>Active</span>
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>Wired</span>
+<span class="flex items-center gap-1"><span class="w-1.5 h-1.5 rounded-full bg-surface-container-highest"></span>Free</span>
+</div>
+</div>
+<!-- ZFS Storage Pool 'zroot' -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary" data-icon="dns">dns</span>
+              ZPOOL 'zroot' (RAID-Z2)
+            </span>
+<span class="text-xs font-code-sm text-tertiary bg-tertiary/10 px-1 rounded border border-tertiary/30">ONLINE</span>
+</div>
+<div class="my-space-sm">
+<div class="flex items-baseline gap-2">
+<div class="font-headline-lg text-headline-lg font-bold text-on-surface tabular-nums">4.2 <span class="text-xs font-normal text-on-surface-variant">TB</span></div>
+<span class="font-code-sm text-code-sm text-on-surface-variant">/ 12.0 TB Cap</span>
+</div>
+<div class="font-code-sm text-[11px] text-on-surface-variant flex items-center justify-between">
+<span>Scrub: <strong class="text-on-surface">0 errors (3d ago)</strong></span>
+<span class="text-secondary">Ratio: 1.82x (lz4)</span>
+</div>
+</div>
+<div class="w-full bg-surface-container rounded-xs h-1.5 overflow-hidden flex">
+<div class="bg-secondary h-full" style="width: 35%"></div>
+<div class="bg-surface-container-highest h-full flex-1"></div>
+</div>
+<div class="flex justify-between text-[11px] font-code-sm text-on-surface-variant mt-1.5">
+<span>Used: 35%</span>
+<span>Free: 7.8 TB</span>
+<span>Ashift: 12</span>
+</div>
+</div>
+<!-- Network Interface lagg0 (Bonded 10GbE) -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant flex items-center gap-1.5">
+<span class="material-symbols-outlined text-primary-container" data-icon="swap_horiz">swap_horiz</span>
+              NETWORK (lagg0 LACP)
+            </span>
+<span class="text-xs font-code-sm text-secondary bg-surface-container px-1 rounded border border-outline-variant">2x 10Gbps</span>
+</div>
+<div class="my-space-sm flex items-center justify-between">
+<div>
+<div class="font-code-sm text-xs text-on-surface-variant">RX Throughput</div>
+<div class="font-headline-md text-headline-md font-bold text-secondary tabular-nums">240.2 <span class="text-xs font-normal">MB/s</span></div>
+</div>
+<div class="text-right">
+<div class="font-code-sm text-xs text-on-surface-variant">TX Throughput</div>
+<div class="font-headline-md text-headline-md font-bold text-tertiary tabular-nums">180.8 <span class="text-xs font-normal">MB/s</span></div>
+</div>
+</div>
+<div class="w-full bg-surface-container rounded-xs h-1.5 overflow-hidden flex">
+<div class="bg-secondary h-full" style="width: 24%"></div>
+<div class="bg-tertiary h-full" style="width: 18%"></div>
+<div class="bg-surface-container-highest h-full flex-1"></div>
+</div>
+<div class="flex justify-between text-[11px] font-code-sm text-on-surface-variant mt-1.5">
+<span>igb0: UP (10G)</span>
+<span>igb1: UP (10G)</span>
+<span>0 drops</span>
+</div>
+</div>
+</section>
+<!-- ==================== SERVICES GRID & DAEMON MATRIX ==================== -->
+<section class="space-y-space-sm">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="dns">dns</span>
+<h3 class="font-headline-sm text-headline-sm font-bold text-on-surface">
+              Daemon Matrix &amp; Core Protocols
+            </h3>
+<span class="text-xs font-code-sm text-on-surface-variant ml-2">All run via FreeBSD rc.subr service framework</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-6 px-2 bg-surface-container hover:bg-surface-container-highest text-secondary border border-outline-variant rounded font-code-sm text-xs flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="refresh">refresh</span>
+              Check All Services
+            </button>
+</div>
+</div>
+<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-space-md">
+<!-- Card 1: Web Stack (Nginx + Apache + Caddy) -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant">
+<span class="font-label-md text-label-md text-on-surface flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="language">language</span>
+                  WEB SERVICES STACK
+                </span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-code-sm bg-tertiary/10 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  3 Daemons Active
+                </span>
+</div>
+<!-- Sub-daemons -->
+<div class="mt-space-sm space-y-2 text-xs font-code-sm">
+<!-- Nginx -->
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container border border-outline-variant/60">
+<div>
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      nginx 1.26.1
+                    </div>
+<div class="text-[10px] text-on-surface-variant">12 vhosts | HTTP/3 QUIC | TLS 1.3</div>
+</div>
+<div class="flex items-center gap-1">
+<button class="h-5 px-1 bg-surface-container-high hover:bg-surface-container-highest text-[10px] text-secondary rounded border border-outline-variant">reload</button>
+<button class="h-5 px-1 bg-surface-container-high hover:bg-surface-container-highest text-[10px] text-on-surface rounded border border-outline-variant">t</button>
+</div>
+</div>
+<!-- Caddy -->
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container border border-outline-variant/60">
+<div>
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      caddy 2.7.6
+                    </div>
+<div class="text-[10px] text-on-surface-variant">Auto-TLS reverse proxy for Jails (:443)</div>
+</div>
+<div class="flex items-center gap-1">
+<button class="h-5 px-1 bg-surface-container-high hover:bg-surface-container-highest text-[10px] text-secondary rounded border border-outline-variant">reload</button>
+</div>
+</div>
+<!-- Apache24 -->
+<div class="flex items-center justify-between p-1.5 rounded bg-surface-container border border-outline-variant/60">
+<div>
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      apache24 2.4.58
+                    </div>
+<div class="text-[10px] text-on-surface-variant">3 legacy internal PHP vhosts (:8081)</div>
+</div>
+<div class="flex items-center gap-1">
+<button class="h-5 px-1 bg-surface-container-high hover:bg-surface-container-highest text-[10px] text-secondary rounded border border-outline-variant">graceful</button>
+</div>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-2 border-t border-outline-variant flex items-center justify-between text-xs font-code-sm text-on-surface-variant">
+<span>Port Bindings: 80, 443, 8081</span>
+<a class="text-secondary hover:underline flex items-center gap-0.5" href="#">Edit VHosts <span class="material-symbols-outlined text-xs" data-icon="chevron_right">chevron_right</span></a>
+</div>
+</div>
+<!-- Card 2: Database / SQL Engines -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant">
+<span class="font-label-md text-label-md text-on-surface flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="database">database</span>
+                  DATABASE / SQL ENGINES
+                </span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-code-sm bg-tertiary/10 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  Active &amp; Tuned
+                </span>
+</div>
+<div class="mt-space-sm space-y-2 text-xs font-code-sm">
+<!-- PostgreSQL 16 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant/60 space-y-1">
+<div class="flex items-center justify-between">
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      PostgreSQL 16.2
+                    </div>
+<span class="text-[10px] text-secondary">Port: 5432</span>
+</div>
+<div class="text-[10px] text-on-surface-variant flex justify-between">
+<span>4 DBs (prod, staging, auth, logs)</span>
+<span class="text-tertiary">142 active conns</span>
+</div>
+<div class="text-[10px] font-code-sm text-outline flex items-center gap-1">
+<span class="material-symbols-outlined text-[10px]" data-icon="tune">tune</span>
+                    ZFS recordsize=16k | shared_buffers=8GB
+                  </div>
+</div>
+<!-- MariaDB 10.11 -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant/60 space-y-1">
+<div class="flex items-center justify-between">
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      MariaDB 10.11.7
+                    </div>
+<span class="text-[10px] text-secondary">Port: 3306</span>
+</div>
+<div class="text-[10px] text-on-surface-variant flex justify-between">
+<span>8 buffer pools | InnoDB</span>
+<span class="text-tertiary">28 active conns</span>
+</div>
+<div class="text-[10px] font-code-sm text-outline flex items-center gap-1">
+<span class="material-symbols-outlined text-[10px]" data-icon="tune">tune</span>
+                    innodb_doublewrite=0 (ZFS safe)
+                  </div>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-2 border-t border-outline-variant flex items-center justify-between text-xs font-code-sm text-on-surface-variant">
+<span>ZFS Backup: Snapshot hourly</span>
+<a class="text-secondary hover:underline flex items-center gap-0.5" href="#">Manage Pools <span class="material-symbols-outlined text-xs" data-icon="chevron_right">chevron_right</span></a>
+</div>
+</div>
+<!-- Card 3: Mail Stack & FTP / SFTP -->
+<div class="bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between pb-2 border-b border-outline-variant">
+<span class="font-label-md text-label-md text-on-surface flex items-center gap-1.5">
+<span class="material-symbols-outlined text-secondary text-sm" data-icon="mail">mail</span>
+                  MAIL &amp; FILE TRANSFER PROTOCOLS
+                </span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-code-sm bg-tertiary/10 text-tertiary border border-tertiary/30">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                  SPF / DKIM Passing
+                </span>
+</div>
+<div class="mt-space-sm space-y-2 text-xs font-code-sm">
+<!-- Mail Stack -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant/60 space-y-1">
+<div class="flex items-center justify-between">
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      Postfix + Dovecot + OpenDKIM
+                    </div>
+<span class="text-[10px] text-tertiary">Clean</span>
+</div>
+<div class="text-[10px] text-on-surface-variant flex justify-between">
+<span>8,421 msgs processed today</span>
+<span class="text-on-surface">0 in defer queue</span>
+</div>
+<div class="text-[10px] text-outline">
+                    Ports: 25 (SMTP), 587 (Submission), 993 (IMAPS)
+                  </div>
+</div>
+<!-- FTP / SFTP Stack -->
+<div class="p-2 rounded bg-surface-container border border-outline-variant/60 space-y-1">
+<div class="flex items-center justify-between">
+<div class="font-bold text-on-surface flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+                      ProFTPD &amp; OpenSSH SFTP Chroot
+                    </div>
+<span class="text-[10px] text-secondary">4 Transfers</span>
+</div>
+<div class="text-[10px] text-on-surface-variant flex justify-between">
+<span>Isolated to /zroot/data/ftproot</span>
+<span class="text-tertiary">42 MB/s aggregate</span>
+</div>
+<div class="text-[10px] text-outline">
+                    Chroot Jails: Enforced | TLS Required
+                  </div>
+</div>
+</div>
+</div>
+<div class="mt-space-md pt-2 border-t border-outline-variant flex items-center justify-between text-xs font-code-sm text-on-surface-variant">
+<span>DMARC Quarantine: 0</span>
+<a class="text-secondary hover:underline flex items-center gap-0.5" href="#">Queue Manager <span class="material-symbols-outlined text-xs" data-icon="chevron_right">chevron_right</span></a>
+</div>
+</div>
+</div>
+</section>
+<!-- ==================== BOTTOM SPLIT: LIVE DAEMON LOGS & USER SESSIONS ==================== -->
+<section class="grid grid-cols-1 lg:grid-cols-12 gap-space-md">
+<!-- Live System Logs / Terminal Feed (8 cols) -->
+<div class="lg:col-span-8 bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div class="flex items-center justify-between border-b border-outline-variant pb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="terminal">terminal</span>
+<span class="font-headline-sm text-headline-sm font-bold text-on-surface">Live Syslog &amp; Security Feed</span>
+<span class="text-xs font-code-sm text-on-surface-variant">(/var/log/messages &amp; pflog0)</span>
+</div>
+<div class="flex items-center gap-1 text-xs font-code-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary animate-ping"></span>
+<span class="text-tertiary">STREAMING</span>
+</div>
+</div>
+<!-- Color-coded log terminal stream -->
+<div class="my-space-sm bg-surface-container-lowest border border-outline-variant rounded p-2.5 font-code-sm text-code-sm space-y-1.5 h-56 overflow-y-auto leading-tight">
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:42:01.12</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-secondary/15 text-secondary border border-secondary/30 shrink-0">INFO</span>
+<span class="text-on-surface-variant font-mono">kernel: [bastille] jail "web-api-node" (JID 101) VNET epair101b linked to bridge0 with mtu 1500</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:42:01.88</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-tertiary/15 text-tertiary border border-tertiary/30 shrink-0">NOTICE</span>
+<span class="text-on-surface font-mono">nginx[84122]: 10.240.0.12 - - [24/May/2024:15:42:01 +0000] "GET /health HTTP/2.0" 200 48 "-" "DaemonDeck-Probe"</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:41:48.04</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-primary-container/20 text-primary border border-primary-container/40 shrink-0">PF BLOCK</span>
+<span class="text-on-surface-variant font-mono">pf: rule 42/0(match): block in on igb0: 198.51.100.84.44192 &gt; 192.0.2.1.22: Flags [S], seq 389218, win 1024</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:40:12.33</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-secondary/15 text-secondary border border-secondary/30 shrink-0">INFO</span>
+<span class="text-on-surface-variant font-mono">sshd[83991]: Accepted publickey for deploy from 10.0.4.88 port 51220 ssh2: ED25519 SHA256:4vHq9...</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:38:59.01</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-tertiary/15 text-tertiary border border-tertiary/30 shrink-0">ZFS SCRUB</span>
+<span class="text-on-surface-variant font-mono">zfs: pool 'zroot' scrub finished with 0 errors. scrub time: 00:14:22, verified 4.2TB</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:37:10.15</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-secondary/15 text-secondary border border-secondary/30 shrink-0">POSTFIX</span>
+<span class="text-on-surface-variant font-mono">postfix/qmgr[2811]: 4V7L1944jMz01: from=&lt;alerts@datacenter.internal&gt;, size=3812, nrcpts=1 (queue active)</span>
+</div>
+<div class="text-on-surface flex items-start gap-2">
+<span class="text-outline shrink-0">15:35:00.00</span>
+<span class="px-1 py-0.2 rounded text-[10px] bg-secondary/15 text-secondary border border-secondary/30 shrink-0">CRON</span>
+<span class="text-on-surface-variant font-mono">cron[91002]: (root) CMD (/usr/local/bin/bastille verify --all &gt; /dev/null 2&gt;&amp;1)</span>
+</div>
+</div>
+<div class="flex items-center justify-between text-xs font-code-sm text-on-surface-variant">
+<div class="flex items-center gap-2">
+<span>Filter:</span>
+<button class="px-1.5 py-0.5 rounded bg-surface-container text-secondary border border-outline-variant">ALL</button>
+<button class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant border border-outline-variant">JAILS</button>
+<button class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant border border-outline-variant">PF LOG</button>
+<button class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant border border-outline-variant">DAEMONS</button>
+</div>
+<button class="text-secondary hover:underline flex items-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="download">download</span>
+              Export /var/log/messages.gz
+            </button>
+</div>
+</div>
+<!-- Logged-in Users & Identity Manager (4 cols) -->
+<div class="lg:col-span-4 bg-surface-container-low border border-outline-variant rounded p-space-md flex flex-col justify-between">
+<div>
+<div class="flex items-center justify-between border-b border-outline-variant pb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-secondary" data-icon="person">person</span>
+<span class="font-headline-sm text-headline-sm font-bold text-on-surface">Active Terminal Sessions</span>
+</div>
+<span class="text-xs font-code-sm text-secondary bg-surface-container px-1.5 py-0.5 rounded border border-outline-variant">w(1) output</span>
+</div>
+<!-- Active User Sessions -->
+<div class="mt-space-sm space-y-2 text-xs font-code-sm">
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex items-center justify-between">
+<div>
+<div class="font-bold text-on-surface flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+                    root <span class="text-on-surface-variant font-normal text-[10px]">(wheel)</span>
+</div>
+<div class="text-[10px] text-on-surface-variant">pts/0 from 10.0.4.12</div>
+<div class="text-[10px] text-secondary font-mono mt-0.5">what: tmux attach -t core</div>
+</div>
+<div class="text-right">
+<span class="text-[10px] text-on-surface-variant">Idle: 0s</span>
+<button class="block mt-1 text-[10px] text-error hover:underline">kill session</button>
+</div>
+</div>
+<div class="p-2 rounded bg-surface-container border border-outline-variant flex items-center justify-between">
+<div>
+<div class="font-bold text-on-surface flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-secondary"></span>
+                    deploy <span class="text-on-surface-variant font-normal text-[10px]">(ci-bot)</span>
+</div>
+<div class="text-[10px] text-on-surface-variant">pts/1 from 10.0.4.88</div>
+<div class="text-[10px] text-secondary font-mono mt-0.5">what: bastille build api</div>
+</div>
+<div class="text-right">
+<span class="text-[10px] text-on-surface-variant">Idle: 4m</span>
+<button class="block mt-1 text-[10px] text-error hover:underline">kill session</button>
+</div>
+</div>
+</div>
+</div>
+<!-- User Management Quick Actions -->
+<div class="mt-space-md pt-space-sm border-t border-outline-variant space-y-1.5">
+<span class="font-label-sm text-label-sm text-on-surface-variant uppercase">User &amp; Access Management</span>
+<div class="grid grid-cols-2 gap-1.5 text-xs font-code-sm">
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="group_add">group_add</span>
+                Add user to wheel
+              </button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="key">key</span>
+                SSH Keys
+              </button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="badge">badge</span>
+                pw groupmod
+              </button>
+<button class="h-6 px-1.5 bg-surface-container hover:bg-surface-container-highest text-on-surface border border-outline-variant rounded flex items-center justify-center gap-1">
+<span class="material-symbols-outlined text-xs" data-icon="lock_reset">lock_reset</span>
+                Sudoers Policy
+              </button>
+</div>
+</div>
+</div>
+</section>
+</main>
+<!-- Operational Status Bar Footer -->
+<footer class="h-6 bg-surface-container-lowest border-t border-outline-variant px-space-lg flex items-center justify-between text-[11px] font-code-sm text-on-surface-variant">
+<div class="flex items-center gap-4">
+<span class="flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+          Kernel: GENERIC amd64 (SMP)
+        </span>
+<span>Entropy Source: RDRAND + Fortuna</span>
+<span>PF: 34,912 states active</span>
+</div>
+<div class="flex items-center gap-3">
+<span>Bastille OCI Translation Core v2.4</span>
+<span class="text-outline">|</span>
+<span class="text-secondary">FreeBSD Foundation Compliant</span>
+</div>
+</footer>
+</div>
+</body></html>

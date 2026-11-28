@@ -1,0 +1,31 @@
+#!/bin/sh
+# PROVIDE: daemondeckd
+# REQUIRE: NETWORKING zfs pf jail
+# KEYWORD: shutdown
+#
+# Install on FreeBSD:
+#   install -m 755 daemondeckd-freebsd-amd64 /usr/local/sbin/daemondeckd
+#   install -m 755 rc.d/daemondeckd /usr/local/etc/rc.d/daemondeckd
+#   sysrc daemondeckd_enable="YES"
+#   sysrc daemondeckd_live_exec="true"
+#   service daemondeckd start
+
+. /etc/rc.subr
+
+name="daemondeckd"
+rcvar="${name}_enable"
+
+load_rc_config $name
+
+: ${daemondeckd_enable:="NO"}
+: ${daemondeckd_port:="3000"}
+: ${daemondeckd_data_dir:="/var/db/daemondeck"}
+: ${daemondeckd_dist_dir:="/usr/local/share/daemondeck/dist"}
+: ${daemondeckd_live_exec:="true"}
+
+pidfile="/var/run/${name}.pid"
+procname="/usr/local/sbin/${name}"
+command="/usr/sbin/daemon"
+command_args="-f -r -R 3 -P ${pidfile} -o /var/log/${name}.log -- /usr/bin/env PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} DIST_DIR=${daemondeckd_dist_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} ${procname}"
+
+run_rc_command "$1"

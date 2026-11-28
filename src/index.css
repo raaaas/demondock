@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: #0f131c;
+  --color-surface: #0f131c;
+  --color-surface-dim: #0f131c;
+  --color-surface-container-lowest: #0a0e16;
+  --color-surface-container-low: #181c24;
+  --color-surface-container: #1c2028;
+  --color-surface-container-high: #262a33;
+  --color-surface-container-highest: #31353e;
+  --color-outline-variant: #5c3f40;
+  --color-outline: #ac8889;
+  --color-on-surface: #dfe2ee;
+  --color-on-surface-variant: #e5bdbe;
+  --color-primary: #ffb3b6;
+  --color-primary-container: #e11d48;
+  --color-on-primary-container: #fffaf9;
+  --color-inverse-primary: #be0037;
+  --color-secondary: #89ceff;
+  --color-tertiary: #4edea3;
+  --color-tertiary-container: #00845a;
+  --color-error: #ffb4ab;
+  --color-error-container: #93000a;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-background);
+    color: var(--color-on-surface);
+  }
+
+  code, pre, kbd, samp {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: #0a0e16;
+}
+::-webkit-scrollbar-thumb {
+  background: #31353e;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #5c3f40;
+}

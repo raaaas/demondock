@@ -1,0 +1,6 @@
+{
+  "name": "DaemonDeck",
+  "description": "FreeBSD Enterprise Server Control Panel & Portainer-style OCI Dockerfile/Compose-to-VNET Jail Transpiler with rc.d service supervision, ZFS storage isolation, and PF firewall management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
