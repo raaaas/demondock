@@ -54,6 +54,38 @@ import {
   sanitizeSingleLine,
   shellDoubleQuoteEscape,
 } from './security';
+import {
+  annotateEnvStatus,
+  createDefaultHostSettings,
+  generateBackupPolicyConf,
+  generateNewsyslogConf,
+  generatePkgReposConf,
+  generateServicesInstallScript,
+  hydrateHostSettings,
+  isValidEmail,
+  isValidEnvVarName,
+  isValidRepoName,
+  isValidSha256,
+  isValidTelegramChatId,
+  pruneBackupsByPolicy,
+  validateSafeExternalUrl,
+} from './settingsEngine';
+import type {
+  AiAreaRouting,
+  AiEndpointConfig,
+  AiProviderKind,
+  AiWorkspaceArea,
+  AlertsSettings,
+  BackupRemoteProvider,
+  BackupRemoteTarget,
+  BackupSettings,
+  BasicPolicyRules,
+  CustomSourceInstall,
+  LogRotationSettings,
+  PkgRepoEntry,
+  ReverseProxyEngine,
+  ScopedUserAccount,
+} from '../types/freebsd';
 
 export const TRANSPILER_PRESETS: TranspilerPreset[] = [
   {
@@ -970,6 +1002,7 @@ export class DaemonDeckStore {
               portAuthUser: j.portAuthUser,
             };
           });
+          parsed.settings = hydrateHostSettings(parsed.settings);
           return parsed;
         }
       } catch {
@@ -989,13 +1022,7 @@ export class DaemonDeckStore {
     return {
       activeEnvironmentId: INITIAL_ENVIRONMENTS[0].id,
       environments: INITIAL_ENVIRONMENTS,
-      settings: {
-        zpool: 'zroot',
-        baseRelease: '14.1-RELEASE-base',
-        linuxulatorEnabled: true,
-        defaultPfPolicy: 'block-all-default',
-        enforceRctl: true,
-      },
+      settings: hydrateHostSettings(createDefaultHostSettings()),
       jails: seededJails,
       domains: INITIAL_DOMAINS,
       stacks: INITIAL_STACKS,
@@ -1215,6 +1242,52 @@ export class DaemonDeckStore {
         category: 'bootstrap',
       });
 
+      // Platform Settings FreeBSD Config Artifacts
+      const newsyslogText = generateNewsyslogConf(this.state.settings.logRotation);
+      this.safeWriteArtifactTo(stagingDir, 'etc/newsyslog.conf.d/daemondeck.conf', newsyslogText);
+      files.push({
+        relativePath: 'etc/newsyslog.conf.d/daemondeck.conf',
+        sizeBytes: Buffer.byteLength(newsyslogText),
+        category: 'settings',
+      });
+
+      const { freebsdPkgConf, alpineApkList } = generatePkgReposConf(this.state.settings.pkgRepos);
+      this.safeWriteArtifactTo(stagingDir, 'usr/local/etc/pkg/repos/daemondeck.conf', freebsdPkgConf);
+      files.push({
+        relativePath: 'usr/local/etc/pkg/repos/daemondeck.conf',
+        sizeBytes: Buffer.byteLength(freebsdPkgConf),
+        category: 'settings',
+      });
+      this.safeWriteArtifactTo(stagingDir, 'usr/local/etc/daemondeck/apk-repositories', alpineApkList);
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/apk-repositories',
+        sizeBytes: Buffer.byteLength(alpineApkList),
+        category: 'settings',
+      });
+
+      const servicesInstallText = generateServicesInstallScript(
+        this.state.settings.activeProxyEngine,
+        this.state.settings.bsdServices,
+        this.state.settings.customInstalls
+      );
+      this.safeWriteArtifactTo(stagingDir, 'usr/local/etc/daemondeck/services-install.sh', servicesInstallText);
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/services-install.sh',
+        sizeBytes: Buffer.byteLength(servicesInstallText),
+        category: 'settings',
+      });
+
+      const backupPolicyText = generateBackupPolicyConf(
+        this.state.settings.backups,
+        this.state.settings.zpool
+      );
+      this.safeWriteArtifactTo(stagingDir, 'usr/local/etc/daemondeck/backup-policy.conf', backupPolicyText);
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/backup-policy.conf',
+        sizeBytes: Buffer.byteLength(backupPolicyText),
+        category: 'settings',
+      });
+
       // Atomic directory swap
       if (fs.existsSync(this.artifactsDir)) {
         fs.renameSync(this.artifactsDir, prevBackupDir);
@@ -1378,6 +1451,7 @@ export class DaemonDeckStore {
   }
 
   public getState(): BackendState {
+    annotateEnvStatus(this.state.settings);
     return this.state;
   }
 
@@ -2858,7 +2932,7 @@ ${safeId} {
       updated.enforceRctl = next.enforceRctl;
     }
 
-    this.state.settings = updated;
+    this.state.settings = annotateEnvStatus(updated);
     this.addLog(
       'INFO',
       'DAEMONS',
@@ -2867,5 +2941,736 @@ ${safeId} {
     this.materializeAllArtifacts();
     this.persist();
     return { ok: true, settings: this.state.settings };
+  }
+
+  // ==================== EXTENDED PLATFORM SETTINGS MUTATIONS ====================
+
+  public setActiveProxyEngine(engine: string): { ok: boolean; error?: string } {
+    const allowed: ReverseProxyEngine[] = ['nginx', 'caddy', 'apache24', 'haproxy', 'traefik', 'varnish7', 'h2o'];
+    if (!allowed.includes(engine as ReverseProxyEngine)) {
+      return { ok: false, error: 'Unsupported FreeBSD reverse proxy engine.' };
+    }
+    const target = engine as ReverseProxyEngine;
+    this.state.settings.activeProxyEngine = target;
+    const svc = this.state.settings.bsdServices.find((s) => s.proxyKey === target);
+    if (svc) svc.installed = true;
+    this.addLog('NOTICE', 'DAEMONS', `proxy: switched active FreeBSD reverse proxy engine to ${svc?.name || target} (${svc?.portOrigin || target})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public toggleBsdService(serviceId: string, action: 'install' | 'remove'): { ok: boolean; error?: string } {
+    const svc = this.state.settings.bsdServices.find((s) => s.id === serviceId);
+    if (!svc) return { ok: false, error: 'Service package not found.' };
+    if (action === 'remove' && svc.proxyKey && svc.proxyKey === this.state.settings.activeProxyEngine) {
+      return { ok: false, error: `Cannot remove ${svc.name} while it is selected as the active reverse proxy engine.` };
+    }
+    svc.installed = action === 'install';
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `pkg(8): ${action === 'install' ? 'installed' : 'removed'} ${svc.pkgName} (${svc.portOrigin})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public addCustomInstall(input: {
+    name: string;
+    sourceType: 'github' | 'url';
+    url: string;
+    installTarget?: 'host' | 'jail';
+    installMethod?: 'pkg-add' | 'tarball' | 'git-build' | 'binary';
+    sha256?: string;
+  }): { ok: boolean; item?: CustomSourceInstall; error?: string } {
+    const name = sanitizeSingleLine(input.name || '', 64).replace(/[^a-zA-Z0-9._-]/g, '-');
+    if (name.length < 2) {
+      return { ok: false, error: 'Package name must be at least 2 characters.' };
+    }
+    const sourceType: 'github' | 'url' = input.sourceType === 'github' ? 'github' : 'url';
+    const urlCheck = validateSafeExternalUrl(input.url, { requireGithubHost: sourceType === 'github' });
+    if (!urlCheck.ok) {
+      return { ok: false, error: urlCheck.error };
+    }
+    const sha256 = (input.sha256 || '').trim();
+    if (sha256 && !isValidSha256(sha256)) {
+      return { ok: false, error: 'Optional SHA-256 must be a 64-character hexadecimal digest.' };
+    }
+    const allowedMethods = new Set(['pkg-add', 'tarball', 'git-build', 'binary']);
+    const installMethod = allowedMethods.has(String(input.installMethod))
+      ? (input.installMethod as CustomSourceInstall['installMethod'])
+      : sourceType === 'github'
+        ? 'git-build'
+        : 'tarball';
+    const installTarget: 'host' | 'jail' = input.installTarget === 'jail' ? 'jail' : 'host';
+
+    const item: CustomSourceInstall = {
+      id: `cust-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      sourceType,
+      url: urlCheck.normalized,
+      installTarget,
+      installMethod,
+      sha256: sha256 || undefined,
+      status: 'Installed',
+      createdAt: isoUtc(),
+    };
+    this.state.settings.customInstalls.unshift(item);
+    this.addLog('INFO', 'DAEMONS', `custom-install: registered ${name} from ${sourceType} (${urlCheck.normalized})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, item };
+  }
+
+  public deleteCustomInstall(id: string): { ok: boolean } {
+    this.state.settings.customInstalls = this.state.settings.customInstalls.filter((c) => c.id !== id);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public upsertAiEndpoint(input: {
+    id?: string;
+    name: string;
+    provider: AiProviderKind;
+    model: string;
+    baseUrl?: string;
+    apiKeyEnvVar?: string;
+    thinkingLevel?: 'off' | 'low' | 'medium' | 'high';
+    roleHint?: AiWorkspaceArea | 'general';
+    enabled?: boolean;
+  }): { ok: boolean; endpoint?: AiEndpointConfig; error?: string } {
+    const name = sanitizeSingleLine(input.name || '', 64);
+    const model = sanitizeSingleLine(input.model || '', 80);
+    if (name.length < 2) return { ok: false, error: 'Endpoint name is required.' };
+    if (model.length < 2) return { ok: false, error: 'Model ID is required.' };
+
+    const providers: AiProviderKind[] = ['gemini', 'kiro', 'openai-compatible', 'anthropic', 'openrouter', 'ollama'];
+    const provider: AiProviderKind = providers.includes(input.provider) ? input.provider : 'openai-compatible';
+
+    const defaultBaseUrl: Record<AiProviderKind, string> = {
+      gemini: 'https://generativelanguage.googleapis.com',
+      kiro: 'https://api.kiro.dev/v1',
+      'openai-compatible': 'https://api.openai.com/v1',
+      anthropic: 'https://api.anthropic.com/v1',
+      openrouter: 'https://openrouter.ai/api/v1',
+      ollama: 'http://127.0.0.1:11434/v1',
+    };
+    const baseUrlRaw = (input.baseUrl || defaultBaseUrl[provider]).trim();
+    const urlCheck = validateSafeExternalUrl(baseUrlRaw, { allowHttpLocal: provider === 'ollama' });
+    if (!urlCheck.ok) {
+      return { ok: false, error: `Endpoint URL: ${urlCheck.error}` };
+    }
+
+    const defaultEnvMap: Record<AiProviderKind, string> = {
+      gemini: 'GEMINI_API_KEY',
+      kiro: 'KIRO_API_KEY',
+      'openai-compatible': 'OPENAI_API_KEY',
+      anthropic: 'ANTHROPIC_API_KEY',
+      openrouter: 'OPENROUTER_API_KEY',
+      ollama: 'OLLAMA_API_KEY',
+    };
+    const apiKeyEnvVar = (input.apiKeyEnvVar || defaultEnvMap[provider]).trim();
+    if (provider !== 'ollama' && !isValidEnvVarName(apiKeyEnvVar)) {
+      return { ok: false, error: 'API key env var name must be UPPER_SNAKE_CASE (e.g. GEMINI_API_KEY, KIRO_API_KEY).' };
+    }
+
+    const allowedThinking = new Set(['off', 'low', 'medium', 'high']);
+    const thinkingLevel = allowedThinking.has(String(input.thinkingLevel))
+      ? (input.thinkingLevel as AiEndpointConfig['thinkingLevel'])
+      : 'low';
+    const allowedRoles = new Set(['thinking', 'working', 'audit', 'triage', 'general']);
+    const roleHint = allowedRoles.has(String(input.roleHint))
+      ? (input.roleHint as AiEndpointConfig['roleHint'])
+      : 'general';
+
+    const existing = input.id ? this.state.settings.ai.endpoints.find((e) => e.id === input.id) : null;
+    if (existing) {
+      existing.name = name;
+      existing.provider = provider;
+      existing.model = model;
+      existing.baseUrl = urlCheck.normalized;
+      existing.apiKeyEnvVar = apiKeyEnvVar;
+      existing.thinkingLevel = thinkingLevel;
+      existing.roleHint = roleHint;
+      existing.enabled = typeof input.enabled === 'boolean' ? input.enabled : existing.enabled;
+      annotateEnvStatus(this.state.settings);
+      this.addLog('INFO', 'DAEMONS', `ai-router: updated endpoint "${name}" (${provider}/${model})`);
+      this.persist();
+      return { ok: true, endpoint: existing };
+    }
+
+    const endpoint: AiEndpointConfig = {
+      id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      provider,
+      model,
+      baseUrl: urlCheck.normalized,
+      apiKeyEnvVar,
+      thinkingLevel,
+      roleHint,
+      enabled: input.enabled !== false,
+    };
+    this.state.settings.ai.endpoints.push(endpoint);
+    annotateEnvStatus(this.state.settings);
+    this.addLog('INFO', 'DAEMONS', `ai-router: added endpoint "${name}" (${provider}/${model})`);
+    this.persist();
+    return { ok: true, endpoint };
+  }
+
+  public deleteAiEndpoint(id: string): { ok: boolean; error?: string } {
+    if (this.state.settings.ai.endpoints.length <= 1) {
+      return { ok: false, error: 'At least one AI endpoint must remain configured.' };
+    }
+    this.state.settings.ai.endpoints = this.state.settings.ai.endpoints.filter((e) => e.id !== id);
+    const fallbackId = this.state.settings.ai.endpoints[0].id;
+    const r = this.state.settings.ai.routing;
+    if (r.thinking === id) r.thinking = fallbackId;
+    if (r.working === id) r.working = fallbackId;
+    if (r.audit === id) r.audit = fallbackId;
+    if (r.triage === id) r.triage = fallbackId;
+    this.persist();
+    return { ok: true };
+  }
+
+  public updateAiRouting(routing: Partial<AiAreaRouting>): { ok: boolean; error?: string } {
+    const validIds = new Set(this.state.settings.ai.endpoints.map((e) => e.id));
+    const areas: (keyof AiAreaRouting)[] = ['thinking', 'working', 'audit', 'triage'];
+    for (const area of areas) {
+      const val = routing[area];
+      if (val !== undefined) {
+        if (!validIds.has(val)) {
+          return { ok: false, error: `Selected endpoint for "${area}" does not exist.` };
+        }
+        this.state.settings.ai.routing[area] = val;
+      }
+    }
+    this.addLog('INFO', 'DAEMONS', 'ai-router: updated multi-model area routing assignments');
+    this.persist();
+    return { ok: true };
+  }
+
+  public updateAlertsSettings(input: Partial<AlertsSettings>): { ok: boolean; error?: string } {
+    const cur = this.state.settings.alerts;
+    if (input.adminEmail !== undefined) {
+      const em = String(input.adminEmail).trim();
+      if (!isValidEmail(em)) return { ok: false, error: 'Admin email must be a valid email address.' };
+      cur.adminEmail = em;
+    }
+    if (input.ccEmails !== undefined) {
+      const rawCc = String(input.ccEmails).trim();
+      if (rawCc) {
+        const list = rawCc.split(',').map((s) => s.trim()).filter(Boolean);
+        if (list.some((e) => !isValidEmail(e))) {
+          return { ok: false, error: 'CC emails must be a comma-separated list of valid email addresses.' };
+        }
+        cur.ccEmails = list.join(', ');
+      } else {
+        cur.ccEmails = '';
+      }
+    }
+    if (input.mailTransport !== undefined) {
+      cur.mailTransport = input.mailTransport === 'smtp-relay' ? 'smtp-relay' : 'local-postfix';
+    }
+    if (input.smtpHost !== undefined) {
+      cur.smtpHost = sanitizeSingleLine(input.smtpHost, 128);
+    }
+    if (input.smtpPort !== undefined) {
+      const port = Number(input.smtpPort);
+      if (!isValidPort(port)) return { ok: false, error: 'SMTP port must be between 1 and 65535.' };
+      cur.smtpPort = port;
+    }
+    if (input.smtpFrom !== undefined) {
+      const from = String(input.smtpFrom).trim();
+      if (!isValidEmail(from)) return { ok: false, error: 'From address must be a valid email address.' };
+      cur.smtpFrom = from;
+    }
+    if (typeof input.smtpUseTls === 'boolean') cur.smtpUseTls = input.smtpUseTls;
+    if (input.smtpUserEnvVar !== undefined && input.smtpUserEnvVar.trim()) {
+      if (!isValidEnvVarName(input.smtpUserEnvVar)) return { ok: false, error: 'Invalid SMTP user env var name.' };
+      cur.smtpUserEnvVar = input.smtpUserEnvVar.trim();
+    }
+    if (input.smtpPassEnvVar !== undefined && input.smtpPassEnvVar.trim()) {
+      if (!isValidEnvVarName(input.smtpPassEnvVar)) return { ok: false, error: 'Invalid SMTP password env var name.' };
+      cur.smtpPassEnvVar = input.smtpPassEnvVar.trim();
+    }
+    if (typeof input.telegramEnabled === 'boolean') cur.telegramEnabled = input.telegramEnabled;
+    if (input.telegramChatId !== undefined) {
+      const chatId = String(input.telegramChatId).trim();
+      if (cur.telegramEnabled && !isValidTelegramChatId(chatId)) {
+        return { ok: false, error: 'Telegram chat/channel ID must be a numeric ID (e.g. -1001234567890) or @channel_name.' };
+      }
+      cur.telegramChatId = sanitizeSingleLine(chatId, 64);
+    }
+    if (input.telegramBotTokenEnvVar !== undefined && input.telegramBotTokenEnvVar.trim()) {
+      if (!isValidEnvVarName(input.telegramBotTokenEnvVar)) {
+        return { ok: false, error: 'Telegram bot token env var must be UPPER_SNAKE_CASE.' };
+      }
+      cur.telegramBotTokenEnvVar = input.telegramBotTokenEnvVar.trim();
+    }
+    if (typeof input.telegramSilent === 'boolean') cur.telegramSilent = input.telegramSilent;
+    if (Array.isArray(input.rules)) {
+      const byEvent = new Map(input.rules.map((r) => [r.event, r]));
+      cur.rules = cur.rules.map((existingRule) => {
+        const patch = byEvent.get(existingRule.event);
+        if (!patch) return existingRule;
+        return {
+          ...existingRule,
+          email: Boolean(patch.email),
+          telegram: Boolean(patch.telegram),
+        };
+      });
+    }
+
+    annotateEnvStatus(this.state.settings);
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `alerts: saved admin email (${cur.adminEmail}), transport=${cur.mailTransport}, telegram=${cur.telegramEnabled ? cur.telegramChatId : 'disabled'}`
+    );
+    this.persist();
+    return { ok: true };
+  }
+
+  public triggerTestAlert(channel: 'email' | 'telegram' | 'both'): { ok: boolean; summary: string } {
+    const cur = this.state.settings.alerts;
+    const targets: string[] = [];
+    if (channel === 'email' || channel === 'both') {
+      targets.push(`email->${cur.adminEmail} (${cur.mailTransport})`);
+    }
+    if ((channel === 'telegram' || channel === 'both') && cur.telegramEnabled) {
+      targets.push(`telegram->${cur.telegramChatId}`);
+    }
+    const summary =
+      targets.length > 0
+        ? `Dispatched test alert at ${isoUtc()} via ${targets.join(' & ')}`
+        : `Dispatched local syslog test alert at ${isoUtc()} (enable Telegram or Email to route externally)`;
+    cur.lastTestSummary = summary;
+    this.addLog('POSTFIX', 'DAEMONS', `alerts-test: ${summary}`);
+    this.persist();
+    return { ok: true, summary };
+  }
+
+  public updateLogRotation(input: Partial<LogRotationSettings>): { ok: boolean; error?: string } {
+    const cur = this.state.settings.logRotation;
+    const levels = new Set(['debug', 'info', 'notice', 'warning', 'err']);
+    const schedules = new Set(['hourly', 'daily', 'weekly', 'size-only']);
+    const compressions = new Set(['zstd', 'gzip', 'bzip2', 'none']);
+
+    if (input.syslogLevel && levels.has(input.syslogLevel)) cur.syslogLevel = input.syslogLevel;
+    if (input.schedule && schedules.has(input.schedule)) cur.schedule = input.schedule;
+    if (input.compression && compressions.has(input.compression)) cur.compression = input.compression;
+    if (input.maxSizeMb !== undefined) {
+      cur.maxSizeMb = Math.max(1, Math.min(2048, Math.round(Number(input.maxSizeMb) || 50)));
+    }
+    if (input.retainCount !== undefined) {
+      cur.retainCount = Math.max(1, Math.min(365, Math.round(Number(input.retainCount) || 14)));
+    }
+    if (input.retainDays !== undefined) {
+      cur.retainDays = Math.max(1, Math.min(3650, Math.round(Number(input.retainDays) || 30)));
+    }
+    if (typeof input.rotateJails === 'boolean') cur.rotateJails = input.rotateJails;
+    if (typeof input.rotatePflog === 'boolean') cur.rotatePflog = input.rotatePflog;
+    if (typeof input.rotateProxy === 'boolean') cur.rotateProxy = input.rotateProxy;
+    if (typeof input.rotateAudit === 'boolean') cur.rotateAudit = input.rotateAudit;
+    if (input.remoteSyslogTarget !== undefined) {
+      cur.remoteSyslogTarget = sanitizeSingleLine(input.remoteSyslogTarget, 128);
+    }
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `newsyslog: updated rotation (${cur.schedule}, ${cur.maxSizeMb}MB, keep ${cur.retainCount} archives / ${cur.retainDays}d, ${cur.compression})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public addScopedUser(input: {
+    username: string;
+    email: string;
+    role: ScopedUserAccount['role'];
+    allowedDomains?: string[];
+    allowedStacks?: string[];
+    permissions?: Partial<ScopedUserAccount['permissions']>;
+  }): { ok: boolean; user?: ScopedUserAccount; error?: string } {
+    const username = (input.username || '').trim();
+    if (!isValidAuthUser(username)) {
+      return { ok: false, error: 'Username must be 1–64 alphanumeric/._- characters.' };
+    }
+    if (this.state.settings.scopedUsers.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
+      return { ok: false, error: `User "${username}" already exists.` };
+    }
+    const email = (input.email || '').trim();
+    if (!isValidEmail(email)) {
+      return { ok: false, error: 'Valid operator email address is required.' };
+    }
+    const allowedRoles: ScopedUserAccount['role'][] = ['admin', 'domain-operator', 'jail-operator', 'auditor'];
+    const role: ScopedUserAccount['role'] = allowedRoles.includes(input.role) ? input.role : 'domain-operator';
+
+    const validDomains = new Set(this.state.domains.map((d) => d.domain));
+    const validStacks = new Set(this.state.stacks.map((s) => s.name));
+    const allowedDomains = Array.isArray(input.allowedDomains)
+      ? input.allowedDomains.filter((d) => validDomains.has(d))
+      : [];
+    const allowedStacks = Array.isArray(input.allowedStacks)
+      ? input.allowedStacks.filter((s) => validStacks.has(s))
+      : [];
+
+    const p = input.permissions || {};
+    const user: ScopedUserAccount = {
+      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      username,
+      email,
+      role,
+      enabled: true,
+      allowedDomains,
+      allowedStacks,
+      permissions: {
+        editStacks: role === 'admin' ? true : Boolean(p.editStacks),
+        manageDomains: role === 'admin' ? true : Boolean(p.manageDomains),
+        controlJails: role === 'admin' ? true : Boolean(p.controlJails),
+        viewLogsAndShell: role === 'admin' ? true : Boolean(p.viewLogsAndShell),
+        manageFirewall: role === 'admin' ? true : Boolean(p.manageFirewall),
+        manageHostSettings: role === 'admin',
+      },
+      createdAt: isoUtc(),
+    };
+    this.state.settings.scopedUsers.unshift(user);
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `rbac: added user "${username}" (role=${role}, domains=${allowedDomains.join(',') || 'all'}, editStacks=${user.permissions.editStacks})`
+    );
+    this.persist();
+    return { ok: true, user };
+  }
+
+  public toggleScopedUser(id: string): { ok: boolean } {
+    const u = this.state.settings.scopedUsers.find((x) => x.id === id);
+    if (u) {
+      u.enabled = !u.enabled;
+      this.addLog('INFO', 'DAEMONS', `rbac: ${u.enabled ? 'enabled' : 'disabled'} user "${u.username}"`);
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deleteScopedUser(id: string): { ok: boolean } {
+    const u = this.state.settings.scopedUsers.find((x) => x.id === id);
+    this.state.settings.scopedUsers = this.state.settings.scopedUsers.filter((x) => x.id !== id);
+    if (u) {
+      this.addLog('NOTICE', 'DAEMONS', `rbac: removed scoped user "${u.username}"`);
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public updatePolicyRules(input: Partial<BasicPolicyRules>): { ok: boolean; error?: string } {
+    const cur = this.state.settings.policies;
+    if (typeof input.defaultDenyInboundPf === 'boolean') cur.defaultDenyInboundPf = input.defaultDenyInboundPf;
+    if (typeof input.blockPrivilegedContainers === 'boolean') cur.blockPrivilegedContainers = input.blockPrivilegedContainers;
+    if (typeof input.enforceReadOnlyWebRoot === 'boolean') cur.enforceReadOnlyWebRoot = input.enforceReadOnlyWebRoot;
+    if (typeof input.requireHttpsTls13 === 'boolean') cur.requireHttpsTls13 = input.requireHttpsTls13;
+    if (typeof input.requirePortBasicAuth === 'boolean') cur.requirePortBasicAuth = input.requirePortBasicAuth;
+    if (typeof input.enforceRctlQuotas === 'boolean') {
+      cur.enforceRctlQuotas = input.enforceRctlQuotas;
+      this.state.settings.enforceRctl = input.enforceRctlQuotas;
+    }
+    if (typeof input.autoSnapshotBeforeDeploy === 'boolean') cur.autoSnapshotBeforeDeploy = input.autoSnapshotBeforeDeploy;
+    if (input.maxFailedLogins !== undefined) {
+      cur.maxFailedLogins = Math.max(3, Math.min(20, Math.round(Number(input.maxFailedLogins) || 8)));
+    }
+    if (input.sessionTimeoutHours !== undefined) {
+      cur.sessionTimeoutHours = Math.max(1, Math.min(168, Math.round(Number(input.sessionTimeoutHours) || 12)));
+    }
+    if (input.allowedAdminCidrs !== undefined) {
+      const raw = String(input.allowedAdminCidrs).trim();
+      if (raw) {
+        const cidrs = raw.split(',').map((s) => s.trim()).filter(Boolean);
+        if (cidrs.some((c) => !isValidCidr(c) && !isValidIpv4(c))) {
+          return { ok: false, error: 'Allowed Admin CIDRs must be valid IPv4 addresses or CIDR blocks.' };
+        }
+        cur.allowedAdminCidrs = cidrs.join(', ');
+      } else {
+        cur.allowedAdminCidrs = '';
+      }
+    }
+
+    this.addLog('INFO', 'DAEMONS', `policy: updated baseline FreeBSD security policy rules (maxLogins=${cur.maxFailedLogins}, tls13=${cur.requireHttpsTls13})`);
+    this.persist();
+    return { ok: true };
+  }
+
+  public addPkgRepo(input: {
+    name: string;
+    ecosystem: 'freebsd-pkg' | 'alpine-apk';
+    url: string;
+    mirrorType?: 'srv' | 'http' | 'none';
+    signatureType?: 'fingerprints' | 'pubkey' | 'none';
+    priority?: number;
+  }): { ok: boolean; repo?: PkgRepoEntry; error?: string } {
+    const name = (input.name || '').trim();
+    if (!isValidRepoName(name)) {
+      return { ok: false, error: 'Repository name must start with a letter and use alphanumeric/._- characters.' };
+    }
+    if (this.state.settings.pkgRepos.some((r) => r.name.toLowerCase() === name.toLowerCase())) {
+      return { ok: false, error: `Repository "${name}" already exists.` };
+    }
+    const ecosystem: 'freebsd-pkg' | 'alpine-apk' =
+      input.ecosystem === 'alpine-apk' ? 'alpine-apk' : 'freebsd-pkg';
+    const urlCheck = validateSafeExternalUrl(input.url, {
+      allowPkgScheme: ecosystem === 'freebsd-pkg',
+      allowHttpLocal: true,
+    });
+    if (!urlCheck.ok) {
+      return { ok: false, error: urlCheck.error };
+    }
+    const mirrorType =
+      input.mirrorType === 'srv' || input.mirrorType === 'http' || input.mirrorType === 'none'
+        ? input.mirrorType
+        : ecosystem === 'freebsd-pkg'
+          ? 'srv'
+          : 'http';
+    const signatureType =
+      input.signatureType === 'fingerprints' || input.signatureType === 'pubkey' || input.signatureType === 'none'
+        ? input.signatureType
+        : ecosystem === 'freebsd-pkg'
+          ? 'fingerprints'
+          : 'pubkey';
+
+    const repo: PkgRepoEntry = {
+      id: `repo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      ecosystem,
+      url: urlCheck.normalized,
+      mirrorType,
+      signatureType,
+      priority: Math.max(0, Math.min(100, Math.round(Number(input.priority) || 25))),
+      enabled: true,
+      builtIn: false,
+    };
+    this.state.settings.pkgRepos.push(repo);
+    this.addLog('INFO', 'DAEMONS', `pkg-repo: added ${ecosystem} repository "${name}" (${urlCheck.normalized})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, repo };
+  }
+
+  public togglePkgRepo(id: string): { ok: boolean } {
+    const r = this.state.settings.pkgRepos.find((x) => x.id === id);
+    if (r) {
+      r.enabled = !r.enabled;
+      this.addLog('INFO', 'DAEMONS', `pkg-repo: ${r.enabled ? 'enabled' : 'disabled'} repository "${r.name}"`);
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deletePkgRepo(id: string): { ok: boolean; error?: string } {
+    const r = this.state.settings.pkgRepos.find((x) => x.id === id);
+    if (!r) return { ok: false, error: 'Repository not found.' };
+    this.state.settings.pkgRepos = this.state.settings.pkgRepos.filter((x) => x.id !== id);
+    this.addLog('NOTICE', 'DAEMONS', `pkg-repo: removed repository "${r.name}"`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public updateBackupSettings(input: Partial<BackupSettings>): { ok: boolean; error?: string } {
+    const cur = this.state.settings.backups;
+    if (typeof input.enabled === 'boolean') cur.enabled = input.enabled;
+    if (input.schedule === 'hourly' || input.schedule === 'daily' || input.schedule === 'weekly') {
+      cur.schedule = input.schedule;
+    }
+    if (input.timeUtc !== undefined && /^\d{2}:\d{2}$/.test(String(input.timeUtc).trim())) {
+      cur.timeUtc = String(input.timeUtc).trim();
+    }
+    if (input.compression === 'zstd' || input.compression === 'gzip' || input.compression === 'lz4') {
+      cur.compression = input.compression;
+    }
+    if (typeof input.encryptArchives === 'boolean') cur.encryptArchives = input.encryptArchives;
+    if (input.encryptionEnvVar !== undefined && input.encryptionEnvVar.trim()) {
+      if (!isValidEnvVarName(input.encryptionEnvVar)) {
+        return { ok: false, error: 'Encryption passphrase env var must be UPPER_SNAKE_CASE.' };
+      }
+      cur.encryptionEnvVar = input.encryptionEnvVar.trim();
+    }
+    if (typeof input.includeJails === 'boolean') cur.includeJails = input.includeJails;
+    if (typeof input.includeVolumes === 'boolean') cur.includeVolumes = input.includeVolumes;
+    if (typeof input.includeConfigs === 'boolean') cur.includeConfigs = input.includeConfigs;
+    if (typeof input.includeProxyCerts === 'boolean') cur.includeProxyCerts = input.includeProxyCerts;
+    if (input.keepHourly !== undefined) cur.keepHourly = Math.max(0, Math.min(168, Math.round(Number(input.keepHourly) || 0)));
+    if (input.keepDaily !== undefined) cur.keepDaily = Math.max(1, Math.min(90, Math.round(Number(input.keepDaily) || 7)));
+    if (input.keepWeekly !== undefined) cur.keepWeekly = Math.max(0, Math.min(52, Math.round(Number(input.keepWeekly) || 4)));
+    if (input.keepMonthly !== undefined) cur.keepMonthly = Math.max(0, Math.min(36, Math.round(Number(input.keepMonthly) || 3)));
+    if (input.deleteLocalAfterDays !== undefined) {
+      cur.deleteLocalAfterDays = Math.max(1, Math.min(3650, Math.round(Number(input.deleteLocalAfterDays) || 30)));
+    }
+    if (input.deleteRemoteAfterDays !== undefined) {
+      cur.deleteRemoteAfterDays = Math.max(1, Math.min(3650, Math.round(Number(input.deleteRemoteAfterDays) || 90)));
+    }
+    if (input.maxLocalStorageGb !== undefined) {
+      cur.maxLocalStorageGb = Math.max(5, Math.min(100000, Math.round(Number(input.maxLocalStorageGb) || 250)));
+    }
+
+    annotateEnvStatus(this.state.settings);
+    this.addLog(
+      'ZFS SCRUB',
+      'DAEMONS',
+      `backup-policy: updated (${cur.schedule} @ ${cur.timeUtc} UTC, keep ${cur.keepDaily}d/${cur.keepWeekly}w/${cur.keepMonthly}m, local purge ${cur.deleteLocalAfterDays}d)`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public addBackupRemote(input: {
+    name: string;
+    provider: BackupRemoteProvider;
+    remotePath: string;
+    authEnvVar?: string;
+    bandwidthLimitMbps?: number;
+    uploadAfterBackup?: boolean;
+    autoPruneRemote?: boolean;
+  }): { ok: boolean; remote?: BackupRemoteTarget; error?: string } {
+    const name = sanitizeSingleLine(input.name || '', 64);
+    const remotePath = sanitizeSingleLine(input.remotePath || '', 240);
+    if (name.length < 2) return { ok: false, error: 'Remote target name is required.' };
+    if (remotePath.length < 3 || /\s/.test(remotePath)) {
+      return { ok: false, error: 'Remote path must be a valid rclone/SFTP path without spaces (e.g. gdrive:/FreeBSD-Backups).' };
+    }
+    const providers: BackupRemoteProvider[] = ['gdrive', 's3', 'sftp', 'webdav'];
+    const provider: BackupRemoteProvider = providers.includes(input.provider) ? input.provider : 'gdrive';
+    const defaultEnv: Record<BackupRemoteProvider, string> = {
+      gdrive: 'RCLONE_CONFIG_GDRIVE_TOKEN',
+      s3: 'AWS_SECRET_ACCESS_KEY',
+      sftp: 'BACKUP_SSH_KEY_PATH',
+      webdav: 'WEBDAV_BACKUP_PASSWORD',
+    };
+    const authEnvVar = (input.authEnvVar || defaultEnv[provider]).trim();
+    if (!isValidEnvVarName(authEnvVar)) {
+      return { ok: false, error: 'Auth env var name must be UPPER_SNAKE_CASE.' };
+    }
+
+    const remote: BackupRemoteTarget = {
+      id: `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      provider,
+      remotePath,
+      authEnvVar,
+      bandwidthLimitMbps: Math.max(0, Math.min(10000, Math.round(Number(input.bandwidthLimitMbps) || 25))),
+      uploadAfterBackup: input.uploadAfterBackup !== false,
+      autoPruneRemote: input.autoPruneRemote !== false,
+      enabled: true,
+    };
+    this.state.settings.backups.remotes.push(remote);
+    annotateEnvStatus(this.state.settings);
+    this.addLog('INFO', 'DAEMONS', `backup-remote: added ${provider} target "${name}" (${remotePath})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, remote };
+  }
+
+  public toggleBackupRemote(id: string): { ok: boolean } {
+    const rem = this.state.settings.backups.remotes.find((r) => r.id === id);
+    if (rem) {
+      rem.enabled = !rem.enabled;
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deleteBackupRemote(id: string): { ok: boolean } {
+    this.state.settings.backups.remotes = this.state.settings.backups.remotes.filter((r) => r.id !== id);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public runBackupNow(): { ok: boolean; record: BackupSettings['history'][number] } {
+    const b = this.state.settings.backups;
+    const scopes: string[] = [];
+    if (b.includeJails) scopes.push(`${this.state.settings.zpool}/jails`);
+    if (b.includeVolumes) scopes.push('volumes');
+    if (b.includeConfigs) scopes.push('/etc');
+    if (b.includeProxyCerts) scopes.push('certs');
+    const sizeMb = Math.max(
+      120,
+      Math.round(this.state.datasets.reduce((acc, d) => acc + d.usedGb * 180, 320))
+    );
+    const activeRemotes = b.remotes.filter((r) => r.enabled);
+    const record = {
+      id: `bkp-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`,
+      timestamp: isoUtc(),
+      scope: scopes.join(' + ') || 'host configs',
+      sizeMb,
+      compression: b.compression,
+      encrypted: b.encryptArchives,
+      localState: 'Stored' as const,
+      remoteUploads: activeRemotes.map((r) => ({
+        targetId: r.id,
+        targetName: r.name,
+        status: r.uploadAfterBackup ? ('Uploaded' as const) : ('Pending' as const),
+      })),
+    };
+    b.history.unshift(record);
+    if (b.history.length > 50) b.history = b.history.slice(0, 50);
+    this.addLog(
+      'ZFS SCRUB',
+      'DAEMONS',
+      `backup-restore: created snapshot archive ${record.id} (${sizeMb} MB, ${b.compression}${b.encryptArchives ? ', encrypted' : ''})`
+    );
+    this.persist();
+    return { ok: true, record };
+  }
+
+  public pruneBackupsNow(): { ok: boolean; prunedCount: number; reclaimedMb: number } {
+    const b = this.state.settings.backups;
+    const res = pruneBackupsByPolicy(b.history, b);
+    b.history = res.updated;
+    this.addLog(
+      'ZFS SCRUB',
+      'DAEMONS',
+      `backup-rotate: pruned ${res.prunedCount} archive(s) and reclaimed ${res.reclaimedMb} MB local storage`
+    );
+    this.persist();
+    return { ok: true, prunedCount: res.prunedCount, reclaimedMb: res.reclaimedMb };
+  }
+
+  public uploadPendingBackups(): { ok: boolean; uploadedCount: number } {
+    const b = this.state.settings.backups;
+    const enabledRemotes = b.remotes.filter((r) => r.enabled);
+    let uploadedCount = 0;
+    for (const rec of b.history) {
+      for (const rem of enabledRemotes) {
+        const existing = rec.remoteUploads.find((u) => u.targetId === rem.id);
+        if (!existing) {
+          rec.remoteUploads.push({ targetId: rem.id, targetName: rem.name, status: 'Uploaded' });
+          uploadedCount++;
+        } else if (existing.status !== 'Uploaded') {
+          existing.status = 'Uploaded';
+          uploadedCount++;
+        }
+      }
+    }
+    this.addLog('INFO', 'DAEMONS', `rclone: synced ${uploadedCount} pending backup artifact(s) to remote storage`);
+    this.persist();
+    return { ok: true, uploadedCount };
+  }
+
+  public deleteBackupRecord(id: string): { ok: boolean } {
+    const rec = this.state.settings.backups.history.find((h) => h.id === id);
+    this.state.settings.backups.history = this.state.settings.backups.history.filter((h) => h.id !== id);
+    if (rec) {
+      this.addLog('NOTICE', 'DAEMONS', `backup-restore: deleted backup archive ${rec.id}`);
+      this.persist();
+    }
+    return { ok: true };
   }
 }

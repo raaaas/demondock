@@ -1,5 +1,5 @@
 import '../index.css';
-import type { NavSection, TranspilerMode } from '../types/freebsd';
+import type { AiWorkspaceArea, NavSection, SettingsTabId, TranspilerMode } from '../types/freebsd';
 import { api, setAuthToken, setOnUnauthorized } from './api';
 import { downloadTextFile, escapeHtml, icon } from './dom';
 import { renderOverlays } from './modals';
@@ -81,6 +81,10 @@ const ui: ClientUIState = {
   aiLoading: false,
   aiError: null,
   aiMessages: [],
+  aiArea: 'thinking',
+
+  settingsTab: 'general',
+  serviceCategoryFilter: 'all',
 
   inspectorJid: null,
   inspectorTab: 'overview',
@@ -643,6 +647,7 @@ async function sendAiPrompt(promptText: string): Promise<void> {
       messages: ui.aiMessages,
       currentSource: ui.sourceCode,
       transpilerMode: ui.transpilerMode,
+      area: ui.aiArea,
       transpileSummary: tr
         ? {
             ok: tr.ok,
@@ -1356,6 +1361,150 @@ appRoot.addEventListener('click', async (e) => {
         showToast('Removed endpoint.');
         break;
       }
+
+      // Platform Host Settings & Multi-Model AI
+      case 'open-ai-settings':
+        ui.aiOpen = false;
+        ui.activeNav = 'settings';
+        ui.settingsTab = 'ai';
+        renderFull();
+        break;
+
+      case 'settings-tab':
+        ui.settingsTab = (btn.dataset.tab as SettingsTabId) || 'general';
+        renderMainOnly();
+        break;
+
+      case 'settings-select-proxy': {
+        const engine = btn.dataset.engine || '';
+        if (!engine) break;
+        const res = await api.setProxyEngine(engine);
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast(`Switched primary reverse proxy to ${engine}.`);
+        break;
+      }
+
+      case 'settings-svc-filter':
+        ui.serviceCategoryFilter =
+          (btn.dataset.filter as ClientUIState['serviceCategoryFilter']) || 'all';
+        renderMainOnly();
+        break;
+
+      case 'settings-svc-toggle': {
+        const id = btn.dataset.id || '';
+        const op = btn.dataset.op === 'remove' ? 'remove' : 'install';
+        const res = await api.serviceAction(id, op);
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast(op === 'install' ? 'Installed FreeBSD service package.' : 'Removed FreeBSD service package.');
+        break;
+      }
+
+      case 'settings-delete-custom-install': {
+        const res = await api.deleteCustomInstall(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Removed custom source package.');
+        break;
+      }
+
+      case 'settings-delete-ai-endpoint': {
+        const res = await api.deleteAiEndpoint(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Removed AI endpoint.');
+        break;
+      }
+
+      case 'settings-test-alert': {
+        const channel = (btn.dataset.channel as 'email' | 'telegram' | 'both') || 'both';
+        const res = await api.testAlert(channel);
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Dispatched test alert (see status summary).', 'info');
+        break;
+      }
+
+      case 'settings-toggle-user': {
+        const res = await api.toggleScopedUser(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Updated scoped user account status.');
+        break;
+      }
+
+      case 'settings-delete-user': {
+        const res = await api.deleteScopedUser(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Removed scoped user account.');
+        break;
+      }
+
+      case 'settings-toggle-repo': {
+        const res = await api.togglePkgRepo(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Updated repository status and regenerated pkg config.');
+        break;
+      }
+
+      case 'settings-delete-repo': {
+        const res = await api.deletePkgRepo(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Removed repository.');
+        break;
+      }
+
+      case 'settings-backup-run': {
+        const res = await api.runBackupNow();
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('ZFS backup archive created and queued for remotes.');
+        break;
+      }
+
+      case 'settings-backup-prune': {
+        const res = await api.pruneBackupsNow();
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Applied backup rotation and retention pruning.');
+        break;
+      }
+
+      case 'settings-backup-upload': {
+        const res = await api.uploadPendingBackups();
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Synced pending backup archives to enabled remotes.');
+        break;
+      }
+
+      case 'settings-toggle-remote': {
+        const res = await api.toggleBackupRemote(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Updated remote backup destination.');
+        break;
+      }
+
+      case 'settings-delete-remote': {
+        const res = await api.deleteBackupRemote(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Removed remote backup destination.');
+        break;
+      }
+
+      case 'settings-delete-backup': {
+        const res = await api.deleteBackupRecord(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Deleted backup archive record.');
+        break;
+      }
     }
   } catch (err) {
     ui.busyLabel = null;
@@ -1365,6 +1514,15 @@ appRoot.addEventListener('click', async (e) => {
 
 appRoot.addEventListener('change', async (e) => {
   const el = e.target as HTMLInputElement | HTMLSelectElement;
+
+  if (el.dataset.select === 'ai-area') {
+    const val = el.value as AiWorkspaceArea;
+    if (val === 'thinking' || val === 'working' || val === 'audit' || val === 'triage') {
+      ui.aiArea = val;
+      renderOverlaysOnly();
+    }
+    return;
+  }
 
   if (el.dataset.select === 'preset') {
     const preset = ui.presets.find((p) => p.id === el.value);
@@ -1764,7 +1922,201 @@ appRoot.addEventListener('submit', async (e) => {
         });
         if (res.state) ui.backend = res.state;
         renderFull();
-        showToast('Saved host settings.');
+        showToast('Saved core host defaults.');
+        break;
+      }
+
+      case 'settings-add-custom-install': {
+        const res = await api.addCustomInstall({
+          name: String(fd.get('name') || ''),
+          sourceType: String(fd.get('sourceType') || 'github'),
+          url: String(fd.get('url') || ''),
+          installMethod: String(fd.get('installMethod') || 'git-build'),
+          installTarget: String(fd.get('installTarget') || 'host'),
+          sha256: String(fd.get('sha256') || '').trim() || undefined,
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Added custom source and updated services-install.sh.');
+        break;
+      }
+
+      case 'settings-ai-routing': {
+        const res = await api.updateAiRouting({
+          thinking: String(fd.get('thinking') || ''),
+          working: String(fd.get('working') || ''),
+          audit: String(fd.get('audit') || ''),
+          triage: String(fd.get('triage') || ''),
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Saved multi-model area routing.');
+        break;
+      }
+
+      case 'settings-add-ai-endpoint': {
+        const res = await api.saveAiEndpoint({
+          name: String(fd.get('name') || ''),
+          provider: String(fd.get('provider') || 'gemini'),
+          model: String(fd.get('model') || ''),
+          baseUrl: String(fd.get('baseUrl') || '').trim(),
+          apiKeyEnvVar: String(fd.get('apiKeyEnvVar') || '').trim(),
+          thinkingLevel: String(fd.get('thinkingLevel') || 'low'),
+          enabled: true,
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Registered new AI model endpoint.');
+        break;
+      }
+
+      case 'settings-alerts': {
+        const existingRules = ui.backend?.settings.alerts.rules || [];
+        const rules = existingRules.map((r) => ({
+          ...r,
+          email: fd.get(`rule_email_${r.event}`) === 'on',
+          telegram: fd.get(`rule_tg_${r.event}`) === 'on',
+        }));
+        const res = await api.updateAlerts({
+          adminEmail: String(fd.get('adminEmail') || ''),
+          ccEmails: String(fd.get('ccEmails') || ''),
+          mailTransport: String(fd.get('mailTransport') || 'local-postfix'),
+          smtpHost: String(fd.get('smtpHost') || ''),
+          smtpPort: Number(fd.get('smtpPort') || 587),
+          smtpFrom: String(fd.get('smtpFrom') || ''),
+          smtpUserEnvVar: String(fd.get('smtpUserEnvVar') || 'SMTP_USER'),
+          smtpPassEnvVar: String(fd.get('smtpPassEnvVar') || 'SMTP_PASS'),
+          smtpUseTls: fd.get('smtpUseTls') === 'on',
+          telegramEnabled: fd.get('telegramEnabled') === 'on',
+          telegramChatId: String(fd.get('telegramChatId') || ''),
+          telegramBotTokenEnvVar: String(fd.get('telegramBotTokenEnvVar') || 'TELEGRAM_BOT_TOKEN'),
+          telegramSilent: fd.get('telegramSilent') === 'on',
+          rules,
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Saved Email & Telegram alert settings.');
+        break;
+      }
+
+      case 'settings-logs': {
+        const res = await api.updateLogRotation({
+          syslogLevel: String(fd.get('syslogLevel') || 'info'),
+          schedule: String(fd.get('schedule') || 'daily'),
+          maxSizeMb: Number(fd.get('maxSizeMb') || 50),
+          retainCount: Number(fd.get('retainCount') || 14),
+          retainDays: Number(fd.get('retainDays') || 30),
+          compression: String(fd.get('compression') || 'zstd'),
+          rotateJails: fd.get('rotateJails') === 'on',
+          rotatePflog: fd.get('rotatePflog') === 'on',
+          rotateProxy: fd.get('rotateProxy') === 'on',
+          rotateAudit: fd.get('rotateAudit') === 'on',
+          remoteSyslogTarget: String(fd.get('remoteSyslogTarget') || ''),
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Saved log rotation settings and regenerated newsyslog.conf.');
+        break;
+      }
+
+      case 'settings-add-user': {
+        const allowedDomains = fd.getAll('allowedDomains').map(String).filter(Boolean);
+        const allowedStacks = fd.getAll('allowedStacks').map(String).filter(Boolean);
+        const role = String(fd.get('role') || 'domain-operator');
+        const res = await api.addScopedUser({
+          username: String(fd.get('username') || ''),
+          email: String(fd.get('email') || ''),
+          role,
+          allowedDomains,
+          allowedStacks,
+          permissions: {
+            editStacks: fd.get('perm_editStacks') === 'on',
+            manageDomains: fd.get('perm_manageDomains') === 'on',
+            controlJails: fd.get('perm_controlJails') === 'on',
+            viewLogsAndShell: fd.get('perm_viewLogsAndShell') === 'on',
+            manageFirewall: fd.get('perm_manageFirewall') === 'on',
+            manageHostSettings: role === 'admin',
+          },
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Created scoped operator account.');
+        break;
+      }
+
+      case 'settings-policies': {
+        const res = await api.updatePolicies({
+          defaultDenyInboundPf: fd.get('defaultDenyInboundPf') === 'on',
+          blockPrivilegedContainers: fd.get('blockPrivilegedContainers') === 'on',
+          requireHttpsTls13: fd.get('requireHttpsTls13') === 'on',
+          requirePortBasicAuth: fd.get('requirePortBasicAuth') === 'on',
+          enforceReadOnlyWebRoot: fd.get('enforceReadOnlyWebRoot') === 'on',
+          autoSnapshotBeforeDeploy: fd.get('autoSnapshotBeforeDeploy') === 'on',
+          maxFailedLogins: Number(fd.get('maxFailedLogins') || 5),
+          sessionTimeoutHours: Number(fd.get('sessionTimeoutHours') || 12),
+          allowedAdminCidrs: String(fd.get('allowedAdminCidrs') || ''),
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Saved security & deployment policy rules.');
+        break;
+      }
+
+      case 'settings-add-repo': {
+        const res = await api.addPkgRepo({
+          name: String(fd.get('name') || ''),
+          ecosystem: String(fd.get('ecosystem') || 'freebsd-pkg'),
+          url: String(fd.get('url') || ''),
+          mirrorType: String(fd.get('mirrorType') || 'srv'),
+          signatureType: String(fd.get('signatureType') || 'fingerprints'),
+          priority: Number(fd.get('priority') || 25),
+          enabled: true,
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Added package repository and regenerated repo config.');
+        break;
+      }
+
+      case 'settings-backups': {
+        const res = await api.updateBackups({
+          enabled: fd.get('enabled') === 'on',
+          schedule: String(fd.get('schedule') || 'daily'),
+          timeUtc: String(fd.get('timeUtc') || '03:15'),
+          compression: String(fd.get('compression') || 'zstd'),
+          encryptArchives: fd.get('encryptArchives') === 'on',
+          encryptionEnvVar: String(fd.get('encryptionEnvVar') || 'BACKUP_ENCRYPTION_PASSPHRASE'),
+          includeJails: fd.get('includeJails') === 'on',
+          includeVolumes: fd.get('includeVolumes') === 'on',
+          includeConfigs: fd.get('includeConfigs') === 'on',
+          includeProxyCerts: fd.get('includeProxyCerts') === 'on',
+          keepDaily: Number(fd.get('keepDaily') || 7),
+          keepWeekly: Number(fd.get('keepWeekly') || 4),
+          keepMonthly: Number(fd.get('keepMonthly') || 3),
+          deleteLocalAfterDays: Number(fd.get('deleteLocalAfterDays') || 30),
+          deleteRemoteAfterDays: Number(fd.get('deleteRemoteAfterDays') || 90),
+          maxLocalStorageGb: Number(fd.get('maxLocalStorageGb') || 250),
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Saved backup rotation & retention policy.');
+        break;
+      }
+
+      case 'settings-add-remote': {
+        const res = await api.addBackupRemote({
+          name: String(fd.get('name') || ''),
+          provider: String(fd.get('provider') || 'gdrive'),
+          remotePath: String(fd.get('remotePath') || ''),
+          authEnvVar: String(fd.get('authEnvVar') || '').trim(),
+          bandwidthLimitMbps: Number(fd.get('bandwidthLimitMbps') || 25),
+          uploadAfterBackup: fd.get('uploadAfterBackup') === 'on',
+          autoPruneRemote: fd.get('autoPruneRemote') === 'on',
+          enabled: true,
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Added remote backup upload target.');
         break;
       }
     }

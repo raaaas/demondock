@@ -235,7 +235,238 @@ export interface TerminalSession {
 export interface ArtifactFileEntry {
   relativePath: string;
   sizeBytes: number;
-  category: 'jail.conf' | 'rc.d' | 'fstab' | 'pf.conf' | 'nginx' | 'bootstrap';
+  category: 'jail.conf' | 'rc.d' | 'fstab' | 'pf.conf' | 'nginx' | 'bootstrap' | 'settings';
+}
+
+export type SettingsTabId =
+  | 'general'
+  | 'services'
+  | 'ai'
+  | 'alerts'
+  | 'logs'
+  | 'access'
+  | 'repos'
+  | 'backups';
+
+export type ReverseProxyEngine =
+  | 'nginx'
+  | 'caddy'
+  | 'apache24'
+  | 'haproxy'
+  | 'traefik'
+  | 'varnish7'
+  | 'h2o';
+
+export interface BsdServicePackage {
+  id: string;
+  name: string;
+  pkgName: string;
+  portOrigin: string;
+  category: 'reverse-proxy' | 'apache-ecosystem' | 'web-runtime';
+  summary: string;
+  defaultPort: number;
+  freebsdSupported: boolean;
+  installed: boolean;
+  isProxyEngine?: boolean;
+  proxyKey?: ReverseProxyEngine;
+}
+
+export interface CustomSourceInstall {
+  id: string;
+  name: string;
+  sourceType: 'github' | 'url';
+  url: string;
+  installTarget: 'host' | 'jail';
+  installMethod: 'pkg-add' | 'tarball' | 'git-build' | 'binary';
+  sha256?: string;
+  status: 'Queued' | 'Installed';
+  createdAt: string;
+}
+
+export type AiProviderKind =
+  | 'gemini'
+  | 'kiro'
+  | 'openai-compatible'
+  | 'anthropic'
+  | 'openrouter'
+  | 'ollama';
+
+export type AiWorkspaceArea = 'thinking' | 'working' | 'audit' | 'triage';
+
+export interface AiEndpointConfig {
+  id: string;
+  name: string;
+  provider: AiProviderKind;
+  model: string;
+  baseUrl: string;
+  apiKeyEnvVar: string;
+  thinkingLevel: 'off' | 'low' | 'medium' | 'high';
+  roleHint: AiWorkspaceArea | 'general';
+  enabled: boolean;
+  envConfigured?: boolean;
+}
+
+export interface AiAreaRouting {
+  thinking: string;
+  working: string;
+  audit: string;
+  triage: string;
+}
+
+export interface AiPlatformSettings {
+  endpoints: AiEndpointConfig[];
+  routing: AiAreaRouting;
+}
+
+export type AlertEventKey =
+  | 'jail_crash'
+  | 'pf_block_spike'
+  | 'zfs_degraded_quota'
+  | 'backup_status'
+  | 'ssl_expiry'
+  | 'auth_lockout'
+  | 'daemon_down'
+  | 'pkg_security_update';
+
+export interface AlertRuleConfig {
+  event: AlertEventKey;
+  label: string;
+  description: string;
+  email: boolean;
+  telegram: boolean;
+}
+
+export interface AlertsSettings {
+  adminEmail: string;
+  ccEmails: string;
+  mailTransport: 'local-postfix' | 'smtp-relay';
+  smtpHost: string;
+  smtpPort: number;
+  smtpFrom: string;
+  smtpUseTls: boolean;
+  smtpUserEnvVar: string;
+  smtpPassEnvVar: string;
+  smtpSecretConfigured?: boolean;
+  telegramEnabled: boolean;
+  telegramChatId: string;
+  telegramBotTokenEnvVar: string;
+  telegramSilent: boolean;
+  telegramSecretConfigured?: boolean;
+  rules: AlertRuleConfig[];
+  lastTestSummary?: string;
+}
+
+export interface LogRotationSettings {
+  syslogLevel: 'debug' | 'info' | 'notice' | 'warning' | 'err';
+  schedule: 'hourly' | 'daily' | 'weekly' | 'size-only';
+  maxSizeMb: number;
+  retainCount: number;
+  retainDays: number;
+  compression: 'zstd' | 'gzip' | 'bzip2' | 'none';
+  rotateJails: boolean;
+  rotatePflog: boolean;
+  rotateProxy: boolean;
+  rotateAudit: boolean;
+  remoteSyslogTarget: string;
+}
+
+export interface ScopedUserPermissions {
+  editStacks: boolean;
+  manageDomains: boolean;
+  controlJails: boolean;
+  viewLogsAndShell: boolean;
+  manageFirewall: boolean;
+  manageHostSettings: boolean;
+}
+
+export interface ScopedUserAccount {
+  id: string;
+  username: string;
+  email: string;
+  role: 'admin' | 'domain-operator' | 'jail-operator' | 'auditor';
+  enabled: boolean;
+  allowedDomains: string[];
+  allowedStacks: string[];
+  permissions: ScopedUserPermissions;
+  createdAt: string;
+}
+
+export interface BasicPolicyRules {
+  defaultDenyInboundPf: boolean;
+  blockPrivilegedContainers: boolean;
+  enforceReadOnlyWebRoot: boolean;
+  requireHttpsTls13: boolean;
+  requirePortBasicAuth: boolean;
+  enforceRctlQuotas: boolean;
+  autoSnapshotBeforeDeploy: boolean;
+  maxFailedLogins: number;
+  sessionTimeoutHours: number;
+  allowedAdminCidrs: string;
+}
+
+export interface PkgRepoEntry {
+  id: string;
+  name: string;
+  ecosystem: 'freebsd-pkg' | 'alpine-apk';
+  url: string;
+  mirrorType: 'srv' | 'http' | 'none';
+  signatureType: 'fingerprints' | 'pubkey' | 'none';
+  priority: number;
+  enabled: boolean;
+  builtIn?: boolean;
+}
+
+export type BackupRemoteProvider = 'gdrive' | 's3' | 'sftp' | 'webdav';
+
+export interface BackupRemoteTarget {
+  id: string;
+  name: string;
+  provider: BackupRemoteProvider;
+  remotePath: string;
+  authEnvVar: string;
+  bandwidthLimitMbps: number;
+  uploadAfterBackup: boolean;
+  autoPruneRemote: boolean;
+  enabled: boolean;
+  envConfigured?: boolean;
+}
+
+export interface BackupRecord {
+  id: string;
+  timestamp: string;
+  scope: string;
+  sizeMb: number;
+  compression: 'zstd' | 'gzip' | 'lz4';
+  encrypted: boolean;
+  localState: 'Stored' | 'Pruned';
+  remoteUploads: {
+    targetId: string;
+    targetName: string;
+    status: 'Uploaded' | 'Pending' | 'Failed';
+  }[];
+}
+
+export interface BackupSettings {
+  enabled: boolean;
+  schedule: 'hourly' | 'daily' | 'weekly';
+  timeUtc: string;
+  compression: 'zstd' | 'gzip' | 'lz4';
+  encryptArchives: boolean;
+  encryptionEnvVar: string;
+  encryptionSecretConfigured?: boolean;
+  includeJails: boolean;
+  includeVolumes: boolean;
+  includeConfigs: boolean;
+  includeProxyCerts: boolean;
+  keepHourly: number;
+  keepDaily: number;
+  keepWeekly: number;
+  keepMonthly: number;
+  deleteLocalAfterDays: number;
+  deleteRemoteAfterDays: number;
+  maxLocalStorageGb: number;
+  remotes: BackupRemoteTarget[];
+  history: BackupRecord[];
 }
 
 export interface HostSettings {
@@ -244,6 +475,16 @@ export interface HostSettings {
   linuxulatorEnabled: boolean;
   defaultPfPolicy: 'block-all-default' | 'allow-outbound';
   enforceRctl: boolean;
+  activeProxyEngine: ReverseProxyEngine;
+  bsdServices: BsdServicePackage[];
+  customInstalls: CustomSourceInstall[];
+  ai: AiPlatformSettings;
+  alerts: AlertsSettings;
+  logRotation: LogRotationSettings;
+  scopedUsers: ScopedUserAccount[];
+  policies: BasicPolicyRules;
+  pkgRepos: PkgRepoEntry[];
+  backups: BackupSettings;
 }
 
 export interface BackendState {

@@ -627,6 +627,197 @@ async function startServer() {
     res.json({ ...result, state: store.getState() });
   });
 
+  // Web/Proxy Engine & FreeBSD Services + Custom GitHub/URL Installs
+  app.put('/api/settings/proxy-engine', (req, res) => {
+    const engine = typeof req.body?.engine === 'string' ? req.body.engine : '';
+    const result = store.setActiveProxyEngine(engine);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ...result, state: store.getState() });
+  });
+
+  app.post('/api/settings/services/:id/action', (req, res) => {
+    const action = req.body?.action === 'remove' ? 'remove' : 'install';
+    const result = store.toggleBsdService(req.params.id, action);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ...result, state: store.getState() });
+  });
+
+  app.post('/api/settings/custom-installs', (req, res) => {
+    const result = store.addCustomInstall(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.delete('/api/settings/custom-installs/:id', (req, res) => {
+    store.deleteCustomInstall(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  // Multi-Model AI Endpoints & Area Routing
+  app.post('/api/settings/ai/endpoints', (req, res) => {
+    const result = store.upsertAiEndpoint(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.delete('/api/settings/ai/endpoints/:id', (req, res) => {
+    const result = store.deleteAiEndpoint(req.params.id);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.put('/api/settings/ai/routing', (req, res) => {
+    const result = store.updateAiRouting(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  // Admin Email, Alert Matrix & Telegram
+  app.put('/api/settings/alerts', (req, res) => {
+    const result = store.updateAlertsSettings(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/alerts/test', (req, res) => {
+    const ch = req.body?.channel === 'email' || req.body?.channel === 'telegram' ? req.body.channel : 'both';
+    const result = store.triggerTestAlert(ch);
+    res.json({ ...result, state: store.getState() });
+  });
+
+  // Log Rotation (newsyslog.conf)
+  app.put('/api/settings/logs', (req, res) => {
+    const result = store.updateLogRotation(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  // Scoped Users & Basic Policy Rules
+  app.post('/api/settings/users', (req, res) => {
+    const result = store.addScopedUser(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.patch('/api/settings/users/:id/toggle', (req, res) => {
+    store.toggleScopedUser(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/users/:id', (req, res) => {
+    store.deleteScopedUser(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.put('/api/settings/policies', (req, res) => {
+    const result = store.updatePolicyRules(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  // FreeBSD pkg(8) & Alpine apk Repositories
+  app.post('/api/settings/repos', (req, res) => {
+    const result = store.addPkgRepo(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.patch('/api/settings/repos/:id/toggle', (req, res) => {
+    store.togglePkgRepo(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/repos/:id', (req, res) => {
+    const result = store.deletePkgRepo(req.params.id);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  // Backups, Rotation, Deletion & Remote Upload (Google Drive / S3 / SFTP)
+  app.put('/api/settings/backups', (req, res) => {
+    const result = store.updateBackupSettings(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/backups/remotes', (req, res) => {
+    const result = store.addBackupRemote(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.patch('/api/settings/backups/remotes/:id/toggle', (req, res) => {
+    store.toggleBackupRemote(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/backups/remotes/:id', (req, res) => {
+    store.deleteBackupRemote(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/backups/run', (_req, res) => {
+    const result = store.runBackupNow();
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.post('/api/settings/backups/prune', (_req, res) => {
+    const result = store.pruneBackupsNow();
+    res.json({ ...result, state: store.getState() });
+  });
+
+  app.post('/api/settings/backups/upload-pending', (_req, res) => {
+    const result = store.uploadPendingBackups();
+    res.json({ ...result, state: store.getState() });
+  });
+
+  app.delete('/api/settings/backups/history/:id', (req, res) => {
+    store.deleteBackupRecord(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
   // ==================== AI FREEBSD SRE ASSISTANT ====================
   app.post('/api/ai/chat', async (req, res) => {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
@@ -637,6 +828,12 @@ async function startServer() {
         : req.body?.transpilerMode === 'compose'
           ? 'compose'
           : 'dockerfile';
+    const rawArea = req.body?.area;
+    const area =
+      rawArea === 'thinking' || rawArea === 'working' || rawArea === 'audit' || rawArea === 'triage'
+        ? rawArea
+        : 'thinking';
+    const endpointId = typeof req.body?.endpointId === 'string' ? req.body.endpointId : undefined;
     const rawSummary = req.body?.transpileSummary;
     const transpileSummary =
       rawSummary && typeof rawSummary === 'object'
@@ -654,6 +851,8 @@ async function startServer() {
       currentSource,
       transpilerMode,
       transpileSummary,
+      area,
+      endpointId,
     });
     if (!result.ok) {
       res.status(502).json(result);

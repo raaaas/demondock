@@ -393,10 +393,150 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  setProxyEngine: (engine: string) =>
+    requestJson<ApiMutationResponse>('/api/settings/proxy-engine', {
+      method: 'PUT',
+      body: JSON.stringify({ engine }),
+    }),
+
+  serviceAction: (id: string, action: 'install' | 'remove') =>
+    requestJson<ApiMutationResponse>(`/api/settings/services/${encodeURIComponent(id)}/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+
+  addCustomInstall: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/custom-installs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCustomInstall: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/custom-installs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  saveAiEndpoint: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/ai/endpoints', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAiEndpoint: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/ai/endpoints/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  updateAiRouting: (payload: Record<string, string>) =>
+    requestJson<ApiMutationResponse>('/api/settings/ai/routing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAlerts: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/alerts', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  testAlert: (channel: 'email' | 'telegram' | 'both') =>
+    requestJson<ApiMutationResponse>('/api/settings/alerts/test', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    }),
+
+  updateLogRotation: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/logs', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  addScopedUser: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleScopedUser: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/users/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+    }),
+
+  deleteScopedUser: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  updatePolicies: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/policies', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  addPkgRepo: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/repos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  togglePkgRepo: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/repos/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+    }),
+
+  deletePkgRepo: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/repos/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  updateBackups: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/backups', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  addBackupRemote: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/backups/remotes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleBackupRemote: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/backups/remotes/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+    }),
+
+  deleteBackupRemote: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/backups/remotes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  runBackupNow: () =>
+    requestJson<ApiMutationResponse>('/api/settings/backups/run', {
+      method: 'POST',
+    }),
+
+  pruneBackupsNow: () =>
+    requestJson<ApiMutationResponse>('/api/settings/backups/prune', {
+      method: 'POST',
+    }),
+
+  uploadPendingBackups: () =>
+    requestJson<ApiMutationResponse>('/api/settings/backups/upload-pending', {
+      method: 'POST',
+    }),
+
+  deleteBackupRecord: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/backups/history/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
   aiChat: (payload: {
     messages: { role: 'user' | 'model'; text: string }[];
     currentSource?: string;
     transpilerMode?: TranspilerMode;
+    area?: 'thinking' | 'working' | 'audit' | 'triage';
+    endpointId?: string;
     transpileSummary?: {
       ok: boolean;
       errors: string[];
@@ -405,7 +545,14 @@ export const api = {
       networks: string[];
     };
   }) =>
-    requestJson<{ ok: boolean; reply?: string; model?: string; error?: string }>('/api/ai/chat', {
+    requestJson<{
+      ok: boolean;
+      reply?: string;
+      model?: string;
+      endpointName?: string;
+      area?: string;
+      error?: string;
+    }>('/api/ai/chat', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

@@ -1,7 +1,8 @@
 import path from 'path';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import type { BackendState, TranspilerMode } from '../types/freebsd';
+import type { AiWorkspaceArea, BackendState, TranspilerMode } from '../types/freebsd';
 import { loadAgentHandbook } from './opsScripts';
+import { resolveAiEndpointForArea, validateSafeExternalUrl } from './settingsEngine';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..', '..');
 let cachedAgentHandbook: string | null = null;
@@ -31,6 +32,8 @@ export interface AiChatPayload {
   currentSource?: string;
   transpilerMode?: TranspilerMode;
   transpileSummary?: AiTranspileSummary;
+  area?: AiWorkspaceArea;
+  endpointId?: string;
 }
 
 function escapeUntrustedData(raw: string, maxLen: number): string {
@@ -94,7 +97,7 @@ function buildHostContextPrompt(
 
   const untrustedWorkspacePayload = escapeUntrustedData(
     `LIVE FREEBSD HOST STATE:
-- Pool: ${state.settings.zpool} | Base Release: ${state.settings.baseRelease} | Linuxulator: ${state.settings.linuxulatorEnabled} | PF Policy: ${state.settings.defaultPfPolicy}
+- Pool: ${state.settings.zpool} | Base Release: ${state.settings.baseRelease} | Proxy Engine: ${state.settings.activeProxyEngine} | Linuxulator: ${state.settings.linuxulatorEnabled} | PF Policy: ${state.settings.defaultPfPolicy}
 - Jails (${state.jails.length}):
 ${jailsText || '(none)'}
 - VNET Bridges (${state.bridges.length}):
@@ -132,15 +135,11 @@ ${untrustedWorkspacePayload}
 export async function runFreeBsdAiAssistant(
   state: BackendState,
   payload: AiChatPayload
-): Promise<{ ok: true; reply: string; model: string } | { ok: false; error: string }> {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    return {
-      ok: false,
-      error:
-        'GEMINI_API_KEY is not configured on the server. Add your key in Settings > Secrets to enable the AI Assistant.',
-    };
-  }
+): Promise<
+  | { ok: true; reply: string; model: string; endpointName: string; area: AiWorkspaceArea }
+  | { ok: false; error: string }
+> {
+  const { endpoint, area } = resolveAiEndpointForArea(state.settings, payload.area, payload.endpointId);
 
   const validMessages = (Array.isArray(payload.messages) ? payload.messages : [])
     .filter(
@@ -155,6 +154,84 @@ export async function runFreeBsdAiAssistant(
     return { ok: false, error: 'Please enter a message for the FreeBSD AI Assistant.' };
   }
 
+  const boundedSource =
+    typeof payload.currentSource === 'string' ? payload.currentSource.slice(0, 16000) : undefined;
+  const systemInstruction = buildHostContextPrompt(
+    state,
+    boundedSource,
+    payload.transpilerMode,
+    payload.transpileSummary
+  );
+
+  // Non-Gemini OpenAI-compatible / Kiro / OpenRouter / Ollama proxy branch
+  if (endpoint.provider !== 'gemini') {
+    const envVar = endpoint.apiKeyEnvVar || 'OPENAI_API_KEY';
+    const token = (process.env[envVar] || '').trim();
+    if (endpoint.provider !== 'ollama' && !token) {
+      return {
+        ok: false,
+        error: `Endpoint "${endpoint.name}" (${endpoint.model}) requires server environment variable ${envVar}. Add ${envVar} in Settings > Secrets, or switch the "${area}" route to a Gemini endpoint in Host Settings > AI & Models.`,
+      };
+    }
+    const urlCheck = validateSafeExternalUrl(endpoint.baseUrl, {
+      allowHttpLocal: endpoint.provider === 'ollama',
+    });
+    if (!urlCheck.ok) {
+      return { ok: false, error: `Blocked unsafe AI endpoint URL: ${urlCheck.error}` };
+    }
+
+    const endpointUrl = `${urlCheck.normalized.replace(/\/+$/, '')}/chat/completions`;
+    try {
+      const resp = await fetch(endpointUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          model: endpoint.model,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            ...validMessages.map((m) => ({
+              role: m.role === 'model' ? 'assistant' : 'user',
+              content: m.text.slice(0, 4000),
+            })),
+          ],
+        }),
+      });
+      const json = (await resp.json().catch(() => ({}))) as {
+        choices?: { message?: { content?: string } }[];
+        error?: { message?: string };
+      };
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: `${endpoint.name} (${resp.status}): ${json?.error?.message || 'Upstream model request failed'}`,
+        };
+      }
+      const reply = (json?.choices?.[0]?.message?.content || '').trim();
+      if (!reply) {
+        return { ok: false, error: `${endpoint.name} returned an empty response.` };
+      }
+      return { ok: true, reply, model: endpoint.model, endpointName: endpoint.name, area };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `${endpoint.name} unreachable: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  // Native Google Gemini SDK path
+  const envVar = endpoint.apiKeyEnvVar || 'GEMINI_API_KEY';
+  const apiKey = (process.env[envVar] || process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: `${envVar} is not configured on the server. Add your key in Settings > Secrets to enable the AI Assistant.`,
+    };
+  }
+
   const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -164,15 +241,14 @@ export async function runFreeBsdAiAssistant(
     },
   });
 
-  const model = 'gemini-4-hydrogen';
-  const boundedSource =
-    typeof payload.currentSource === 'string' ? payload.currentSource.slice(0, 16000) : undefined;
-  const systemInstruction = buildHostContextPrompt(
-    state,
-    boundedSource,
-    payload.transpilerMode,
-    payload.transpileSummary
-  );
+  const model = endpoint.model || 'gemini-4-hydrogen';
+  const thinkingMap: Record<string, ThinkingLevel> = {
+    high: ThinkingLevel.HIGH,
+    medium: ThinkingLevel.MEDIUM,
+    low: ThinkingLevel.LOW,
+    off: ThinkingLevel.LOW,
+  };
+  const thinkingLevel = thinkingMap[endpoint.thinkingLevel] || ThinkingLevel.LOW;
 
   const contents = validMessages.map((m) => ({
     role: m.role === 'model' ? 'model' : 'user',
@@ -202,7 +278,7 @@ export async function runFreeBsdAiAssistant(
         config: {
           systemInstruction,
           thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
+            thinkingLevel,
           },
         },
       });
@@ -211,7 +287,7 @@ export async function runFreeBsdAiAssistant(
       if (!text) {
         return { ok: false, error: 'The model returned an empty response.' };
       }
-      return { ok: true, reply: text, model };
+      return { ok: true, reply: text, model, endpointName: endpoint.name, area };
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);

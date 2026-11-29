@@ -99,6 +99,11 @@ export interface ClientUIState {
   aiLoading: boolean;
   aiError: string | null;
   aiMessages: AiChatItem[];
+  aiArea: 'thinking' | 'working' | 'audit' | 'triage';
+
+  // Host & Platform Settings Workspace
+  settingsTab: 'general' | 'services' | 'ai' | 'alerts' | 'logs' | 'access' | 'repos' | 'backups';
+  serviceCategoryFilter: 'all' | 'reverse-proxy' | 'apache-ecosystem';
 
   // Drawers & Modals
   inspectorJid: number | null;

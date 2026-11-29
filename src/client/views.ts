@@ -1,6 +1,7 @@
 import type { BackendState, JailRecord, PfRule, ProxyDomain } from '../types/freebsd';
 import type { ClientUIState, OutputTab } from './state';
 import { escapeHtml, formatBytes, formatMem, icon } from './dom';
+import { renderPlatformSettingsView } from './settingsView';
 
 const ZFS_SEGMENT_COLORS = [
   '#89ceff',
@@ -1312,7 +1313,7 @@ export function renderArtifactsView(ui: ClientUIState): string {
       <div class="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 class="text-xl font-semibold tracking-tight text-[#dfe2ee]">Disk Artifacts</h1>
-          <p class="text-sm text-[#e5bdbe] mt-1">Real FreeBSD configuration files written to <code class="font-mono text-[#89ceff]">./data/freebsd-artifacts/</code> — including jail.conf, rc.d, fstab, pf.conf, and Nginx vhosts.</p>
+          <p class="text-sm text-[#e5bdbe] mt-1">Real FreeBSD configuration files written to <code class="font-mono text-[#89ceff]">./data/freebsd-artifacts/</code> — including jail.conf, rc.d, fstab, pf.conf, Nginx vhosts, newsyslog, pkg/apk repos, and backup policies.</p>
         </div>
         <button type="button" data-action="download-protected" data-url="/api/export/host-bundle" data-filename="daemondeck-freebsd-host-bundle.sh" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer">
           ${icon('download', 'w-3.5 h-3.5')} Export Host Bundle (.sh)
@@ -1527,53 +1528,7 @@ export function renderEnvironmentsView(ui: ClientUIState): string {
 // ==================== HOST SETTINGS ====================
 
 export function renderSettingsView(ui: ClientUIState): string {
-  const s = ui.backend!.settings;
-  return `
-    <div class="space-y-6 max-w-2xl">
-      <div>
-        <h1 class="text-xl font-semibold tracking-tight text-[#dfe2ee]">Host Settings</h1>
-        <p class="text-sm text-[#e5bdbe] mt-1">Default ZFS pool, base release, PF policy, and resource isolation applied to new deployments.</p>
-      </div>
-
-      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-6">
-        <form data-form="update-settings" class="space-y-5 text-xs">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label class="block">
-              <span class="block text-[#e5bdbe] mb-1.5">Default ZFS Pool</span>
-              <input name="zpool" value="${escapeHtml(s.zpool)}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
-            </label>
-            <label class="block">
-              <span class="block text-[#e5bdbe] mb-1.5">Default Bastille Base Release</span>
-              <input name="baseRelease" value="${escapeHtml(s.baseRelease)}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
-            </label>
-          </div>
-
-          <label class="block">
-            <span class="block text-[#e5bdbe] mb-1.5">PF Firewall Default Policy</span>
-            <select name="defaultPfPolicy" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
-              <option value="block-all-default" ${s.defaultPfPolicy === 'block-all-default' ? 'selected' : ''}>block-all-default (Zero-Trust Strict)</option>
-              <option value="allow-outbound" ${s.defaultPfPolicy === 'allow-outbound' ? 'selected' : ''}>allow-outbound (NAT Permissive)</option>
-            </select>
-          </label>
-
-          <div class="space-y-3 pt-1">
-            <label class="flex items-center gap-3 cursor-pointer">
-              <input type="checkbox" name="linuxulatorEnabled" ${s.linuxulatorEnabled ? 'checked' : ''} class="accent-[#e11d48]" />
-              <span class="text-[#dfe2ee]">Auto-enable FreeBSD Linuxulator ABI for Debian/Ubuntu glibc Docker images</span>
-            </label>
-            <label class="flex items-center gap-3 cursor-pointer">
-              <input type="checkbox" name="enforceRctl" ${s.enforceRctl ? 'checked' : ''} class="accent-[#e11d48]" />
-              <span class="text-[#dfe2ee]">Enforce kernel rctl(8) CPU and memoryuse limits on every jail</span>
-            </label>
-          </div>
-
-          <div class="pt-3 border-t border-[#5c3f40]/55 flex justify-end">
-            <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium cursor-pointer">Save Settings</button>
-          </div>
-        </form>
-      </section>
-    </div>
-  `;
+  return renderPlatformSettingsView(ui);
 }
 
 // ==================== GO BACKEND EXPLORER ====================

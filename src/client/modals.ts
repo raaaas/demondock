@@ -860,23 +860,58 @@ function renderAiAssistantDrawer(ui: ClientUIState): string {
     'Explain how the current Dockerfile/YAML maps to FreeBSD jail.conf, VNET, and rc.d/daemon(8).',
   ];
 
+  const aiCfg = ui.backend?.settings?.ai;
+  const endpoints = aiCfg?.endpoints || [];
+  const routing = aiCfg?.routing;
+  const areaLabels: { id: ClientUIState['aiArea']; label: string }[] = [
+    { id: 'thinking', label: 'Thinking' },
+    { id: 'working', label: 'Working' },
+    { id: 'audit', label: 'PF Audit' },
+    { id: 'triage', label: 'Log Triage' },
+  ];
+  const resolveAreaEndpoint = (area: ClientUIState['aiArea']) => {
+    const epId = routing?.[area];
+    return endpoints.find((ep) => ep.id === epId) || endpoints[0];
+  };
+  const activeEndpoint = resolveAreaEndpoint(ui.aiArea);
+
   return `
     <div class="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[2px]" data-modal-backdrop="ai">
       <div class="w-full max-w-xl bg-[#181c24] border-l border-[#5c3f40] h-full flex flex-col shadow-2xl">
         <div class="px-6 py-4 border-b border-[#5c3f40]/55 flex items-center justify-between gap-3">
           <div class="min-w-0">
             <h3 class="text-sm font-semibold text-[#dfe2ee] truncate">FreeBSD SRE Assistant</h3>
-            <p class="text-xs font-mono text-[#ac8889] truncate mt-0.5">Grounded in AGENT.md · Live VNET / ZFS / PF / Scripts</p>
+            <p class="text-xs font-mono text-[#ac8889] truncate mt-0.5">${
+              activeEndpoint
+                ? `${escapeHtml(activeEndpoint.name)} · ${escapeHtml(activeEndpoint.model)}`
+                : 'Grounded in AGENT.md · Live VNET / ZFS / PF'
+            }</p>
           </div>
           <div class="flex items-center gap-2">
-            <button data-action="open-agent-doc" class="px-2.5 py-1 text-xs font-mono rounded bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] cursor-pointer">AGENT.md</button>
+            <button type="button" data-action="open-ai-settings" class="px-2.5 py-1 text-xs font-mono rounded bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#4edea3] cursor-pointer whitespace-nowrap">Models</button>
+            <button type="button" data-action="open-agent-doc" class="px-2.5 py-1 text-xs font-mono rounded bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] cursor-pointer whitespace-nowrap">AGENT.md</button>
             ${
               ui.aiMessages.length > 0
-                ? `<button data-action="ai-clear" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#e5bdbe] cursor-pointer">Clear</button>`
+                ? `<button type="button" data-action="ai-clear" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#e5bdbe] cursor-pointer">Clear</button>`
                 : ''
             }
-            <button data-action="close-ai" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" aria-label="Close AI assistant">${icon('x', 'w-4 h-4')}</button>
+            <button type="button" data-action="close-ai" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" aria-label="Close AI assistant">${icon('x', 'w-4 h-4')}</button>
           </div>
+        </div>
+
+        <div class="px-6 py-2.5 bg-[#0a0e16] border-b border-[#5c3f40]/55 flex items-center justify-between gap-3 text-xs">
+          <label class="flex items-center gap-2 min-w-0 flex-1">
+            <span class="font-mono text-[#ac8889] shrink-0">Area:</span>
+            <select data-select="ai-area" aria-label="AI Workspace Area" class="flex-1 min-w-0 bg-[#181c24] border border-[#5c3f40] rounded px-2.5 py-1 font-mono text-xs text-[#89ceff]">
+              ${areaLabels
+                .map((a) => {
+                  const ep = resolveAreaEndpoint(a.id);
+                  const epDesc = ep ? `${ep.name} (${ep.model})` : 'Default';
+                  return `<option value="${a.id}" ${ui.aiArea === a.id ? 'selected' : ''}>${escapeHtml(a.label)} → ${escapeHtml(epDesc)}</option>`;
+                })
+                .join('')}
+            </select>
+          </label>
         </div>
 
         <div id="dd-ai-scroll" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
