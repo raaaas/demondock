@@ -102,13 +102,40 @@ fi
 log_info "[2/8] Installing required FreeBSD packages via pkg(8)"
 run_cmd env ASSUME_ALWAYS_YES=yes pkg bootstrap -f
 BASE_PKGS="bastille nginx ca_root_nss curl jq git smartmontools"
-if [ "$RUNTIME" = "go" ]; then
-  BASE_PKGS="$BASE_PKGS go122"
-else
+if [ "$RUNTIME" = "node" ]; then
   BASE_PKGS="$BASE_PKGS node20 npm-node20"
 fi
 # shellcheck disable=SC2086
 run_cmd pkg install -y $BASE_PKGS
+
+if [ "$RUNTIME" = "go" ]; then
+  if [ "$DRY_RUN" = "1" ]; then
+    printf "[DRY-RUN] pkg install -y go (or latest go1* package) && ensure /usr/local/bin/go\n"
+  else
+    if ! pkg install -y go 2>/dev/null; then
+      GO_PKG="$(pkg rquery '%n' 2>/dev/null | grep -E '^go1[0-9]+$' | sed 's/^go//' | sort -n | tail -n 1 | sed 's/^/go/' || true)"
+      if [ "$GO_PKG" = "go" ] || [ -z "$GO_PKG" ]; then
+        GO_PKG=""
+        for cand_pkg in go126 go125 go124 go123 go122; do
+          if pkg search -Q name -e "$cand_pkg" >/dev/null 2>&1; then
+            GO_PKG="$cand_pkg"
+            break
+          fi
+        done
+      fi
+      [ -n "$GO_PKG" ] || die "Could not find a Go toolchain package via pkg(8). Install Go manually or run with --runtime node."
+      log_info "Installing versioned FreeBSD Go package: ${GO_PKG}"
+      pkg install -y "$GO_PKG"
+    fi
+    if ! command -v go >/dev/null 2>&1; then
+      GO_BIN="$(detect_go_bin || true)"
+      if [ -n "$GO_BIN" ] && [ ! -e /usr/local/bin/go ]; then
+        log_info "Creating /usr/local/bin/go symlink -> ${GO_BIN}"
+        ln -sf "$GO_BIN" /usr/local/bin/go
+      fi
+    fi
+  fi
+fi
 
 # 3. Provision isolated ZFS dataset hierarchy
 log_info "[3/8] Creating ZFS datasets under $ZPOOL"
@@ -197,7 +224,9 @@ if [ "$RUNTIME" = "go" ]; then
     if [ "$DRY_RUN" = "1" ]; then
       printf "[DRY-RUN] (cd %s/backend-go && go build -trimpath -ldflags='-s -w' -o /usr/local/sbin/daemondeckd .)\n" "$SOURCE_DIR"
     else
-      (cd "${SOURCE_DIR}/backend-go" && go build -trimpath -ldflags="-s -w" -o /usr/local/sbin/daemondeckd .)
+      GO_BIN="$(detect_go_bin || true)"
+      [ -n "$GO_BIN" ] || die "Go compiler binary not found in PATH or /usr/local/bin/go1*"
+      (cd "${SOURCE_DIR}/backend-go" && "$GO_BIN" build -trimpath -ldflags="-s -w" -o /usr/local/sbin/daemondeckd .)
       chmod 755 /usr/local/sbin/daemondeckd
     fi
     run_cmd install -m 755 "${SOURCE_DIR}/backend-go/rc.d/daemondeckd" /usr/local/etc/rc.d/daemondeckd

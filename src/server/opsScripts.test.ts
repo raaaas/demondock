@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
@@ -94,5 +95,23 @@ describe('FreeBSD server ops scripts & AGENT.md integration', () => {
     const cached = getAgentHandbookText();
     assert.ok(loaded.length > 5000, 'AGENT.md should be comprehensive');
     assert.equal(cached, loaded, 'AI Assistant handbook cache must match AGENT.md');
+  });
+
+  it('install.sh avoids hardcoded go122 and resolves versioned FreeBSD Go binaries cleanly', () => {
+    const inst = readOpsScriptFile(PROJECT_ROOT, 'scripts/freebsd/install.sh');
+    const common = readOpsScriptFile(PROJECT_ROOT, 'scripts/freebsd/common.sh');
+    assert.ok(common.content.includes('detect_go_bin()'), 'common.sh must provide detect_go_bin helper');
+    assert.ok(inst.content.includes('pkg install -y go'), 'install.sh should install FreeBSD go meta-package first');
+    assert.ok(inst.content.includes('ln -sf "$GO_BIN" /usr/local/bin/go'), 'install.sh should link versioned go1* binary to /usr/local/bin/go');
+    assert.ok(!inst.content.includes('BASE_PKGS="$BASE_PKGS go122"'), 'install.sh must not hardcode removed go122 package');
+  });
+
+  it('backend-go/rc.d/daemondeckd passes POSIX sh -n and aligns pidfile with daemon(8) supervisor', () => {
+    const rcPath = path.resolve(PROJECT_ROOT, 'backend-go', 'rc.d', 'daemondeckd');
+    execFileSync('sh', ['-n', rcPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const rcContent = fs.readFileSync(rcPath, 'utf-8');
+    assert.ok(rcContent.includes('command="/usr/sbin/daemon"'), 'rc.d must supervise with /usr/sbin/daemon');
+    assert.ok(rcContent.includes('-P ${pidfile}'), 'daemon(8) must write supervisor pidfile');
+    assert.ok(!rcContent.includes('procname="/usr/local/sbin/'), 'rc.d must not override procname to child binary when using -P supervisor pidfile');
   });
 });

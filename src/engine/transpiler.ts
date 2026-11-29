@@ -72,8 +72,8 @@ const LINUX_TO_FREEBSD_PKG: Record<string, string> = {
   mariadb: 'mariadb1011-server',
   'mariadb-client': 'mariadb1011-client',
   'mysql-client': 'mysql80-client',
-  go: 'go122',
-  golang: 'go122',
+  go: 'go',
+  golang: 'go',
   rust: 'rust',
   cargo: 'rust',
   ruby: 'ruby',
@@ -2691,7 +2691,7 @@ function inferPackagesForImage(image: string): string[] {
   if (lower.includes('mysql')) return ['mysql80-server'];
   if (lower.includes('node')) return ['node20', 'npm-node20'];
   if (lower.includes('python')) return ['python311', 'py311-pip'];
-  if (lower.includes('golang') || lower.startsWith('go:')) return ['go122'];
+  if (lower.includes('golang') || lower.startsWith('go:')) return ['go'];
   if (lower.includes('grafana')) return ['grafana'];
   if (lower.includes('prometheus')) return ['prometheus'];
   if (lower.includes('minio')) return ['minio'];

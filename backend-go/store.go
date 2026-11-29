@@ -381,13 +381,15 @@ func (s *Store) BuildMasterPfConfLocked() string {
 		"scrub in all",
 		"",
 	}
+	var translationLines []string
+	var filterLines []string
 	for _, r := range s.state.PfRules {
 		if !r.Enabled {
 			continue
 		}
 		switch r.Action {
 		case "nat":
-			lines = append(lines, fmt.Sprintf("nat on $ext_if from %s to %s -> ($ext_if) # %s", r.Src, r.Dst, r.Comment))
+			translationLines = append(translationLines, fmt.Sprintf("nat on $ext_if from %s to %s -> ($ext_if) # %s", r.Src, r.Dst, r.Comment))
 		case "rdr pass":
 			parts := strings.Split(r.Port, "->")
 			hp := strings.TrimSpace(parts[0])
@@ -399,15 +401,17 @@ func (s *Store) BuildMasterPfConfLocked() string {
 			if iface == "lagg0" {
 				iface = "$ext_if"
 			}
-			lines = append(lines, fmt.Sprintf("rdr pass on %s proto %s to (%s) port %s -> %s port %s # %s", iface, r.Proto, iface, hp, r.Dst, jp, r.Comment))
+			translationLines = append(translationLines, fmt.Sprintf("rdr pass on %s proto %s to (%s) port %s -> %s port %s # %s", iface, r.Proto, iface, hp, r.Dst, jp, r.Comment))
 		default:
 			portPart := ""
 			if r.Port != "" && r.Port != "*" {
 				portPart = " port " + r.Port
 			}
-			lines = append(lines, fmt.Sprintf("%s %s quick on %s proto %s from %s to %s%s # %s", r.Action, r.Direction, r.Iface, r.Proto, r.Src, r.Dst, portPart, r.Comment))
+			filterLines = append(filterLines, fmt.Sprintf("%s %s quick on %s proto %s from %s to %s%s # %s", r.Action, r.Direction, r.Iface, r.Proto, r.Src, r.Dst, portPart, r.Comment))
 		}
 	}
+	lines = append(lines, translationLines...)
+	lines = append(lines, filterLines...)
 	return strings.Join(lines, "\n") + "\n"
 }
 
@@ -593,19 +597,20 @@ func (s *Store) DeployFromOCI(mode, source, stackName, sourceType string) ([]Jai
 		}
 		created = append(created, j)
 
+		targetNet := selectPrimaryEgressNetwork(svc.Networks)
 		for _, p := range svc.Ports {
-			if len(svc.Networks) == 0 {
+			if targetNet == nil {
 				continue
 			}
 			s.state.PfRules = append(s.state.PfRules, PfRule{
-				ID:        fmt.Sprintf("pf-%d-%d", jid, p.HostPort),
+				ID:        fmt.Sprintf("pf-%d-%d-%s", jid, p.HostPort, p.Protocol),
 				Order:     nextOrder,
 				Action:    "rdr pass",
 				Direction: "rdr",
 				Iface:     "lagg0",
 				Proto:     p.Protocol,
 				Src:       "any",
-				Dst:       svc.Networks[0].IP,
+				Dst:       targetNet.IP,
 				Port:      fmt.Sprintf("%d -> %d", p.HostPort, p.JailPort),
 				Comment:   fmt.Sprintf("%s (%s) port forward", name, svc.OriginImage),
 				Enabled:   true,

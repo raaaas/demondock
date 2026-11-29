@@ -24,8 +24,9 @@ load_rc_config $name
 : ${daemondeckd_live_exec:="true"}
 
 pidfile="/var/run/${name}.pid"
-procname="/usr/local/sbin/${name}"
+daemondeckd_bin="/usr/local/sbin/${name}"
+required_files="${daemondeckd_bin}"
 command="/usr/sbin/daemon"
-command_args="-f -r -R 3 -P ${pidfile} -o /var/log/${name}.log -- /usr/bin/env PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} DIST_DIR=${daemondeckd_dist_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} ${procname}"
+command_args="-f -r -R 3 -P ${pidfile} -t ${name} -o /var/log/${name}.log -- /usr/bin/env PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} DIST_DIR=${daemondeckd_dist_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} ${daemondeckd_bin}"
 
 run_rc_command "$1"

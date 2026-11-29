@@ -243,8 +243,16 @@ type BackendState struct {
 }
 
 type CopyDirective struct {
-	Src  string `json:"src"`
-	Dest string `json:"dest"`
+	Src       string `json:"src"`
+	Dest      string `json:"dest"`
+	FromStage string `json:"fromStage,omitempty"`
+}
+
+type HealthcheckSpec struct {
+	Cmd      string `json:"cmd"`
+	Interval string `json:"interval,omitempty"`
+	Timeout  string `json:"timeout,omitempty"`
+	Retries  int    `json:"retries,omitempty"`
 }
 
 type TranspiledServiceSpec struct {
@@ -263,6 +271,10 @@ type TranspiledServiceSpec struct {
 	PkgInstalls    []string                `json:"pkgInstalls"`
 	RunCommands    []string                `json:"runCommands"`
 	CopyDirectives []CopyDirective         `json:"copyDirectives"`
+	BuildStages    []string                `json:"buildStages,omitempty"`
+	StopSignal     string                  `json:"stopSignal,omitempty"`
+	Healthcheck    *HealthcheckSpec        `json:"healthcheck,omitempty"`
+	HostsEntries   []string                `json:"hostsEntries,omitempty"`
 	CPULimitPct    int                     `json:"cpuLimitPct"`
 	MemLimitMB     int                     `json:"memLimitMb"`
 	DependsOn      []string                `json:"dependsOn"`
@@ -278,19 +290,20 @@ type TranspiledServiceSpec struct {
 }
 
 type TranspileResult struct {
-	OK                 bool                    `json:"ok"`
-	Mode               string                  `json:"mode"`
-	StackName          string                  `json:"stackName"`
-	Errors             []string                `json:"errors"`
-	Warnings           []string                `json:"warnings"`
-	Services           []TranspiledServiceSpec `json:"services"`
-	Networks           []VnetBridge            `json:"networks"`
-	Datasets           []ZfsDataset            `json:"datasets"`
-	CombinedJailConf   string                  `json:"combinedJailConf"`
-	CombinedRcScripts  string                  `json:"combinedRcScripts"`
-	CombinedFstab      string                  `json:"combinedFstab"`
-	CombinedPfRules    string                  `json:"combinedPfRules"`
-	ZfsProvisionScript string                  `json:"zfsProvisionScript"`
+	OK                     bool                    `json:"ok"`
+	Mode                   string                  `json:"mode"`
+	StackName              string                  `json:"stackName"`
+	Errors                 []string                `json:"errors"`
+	Warnings               []string                `json:"warnings"`
+	Services               []TranspiledServiceSpec `json:"services"`
+	Networks               []VnetBridge            `json:"networks"`
+	Datasets               []ZfsDataset            `json:"datasets"`
+	CombinedJailConf       string                  `json:"combinedJailConf"`
+	CombinedRcScripts      string                  `json:"combinedRcScripts"`
+	CombinedFstab          string                  `json:"combinedFstab"`
+	CombinedPfRules        string                  `json:"combinedPfRules"`
+	ZfsProvisionScript     string                  `json:"zfsProvisionScript"`
+	NetworkBootstrapScript string                  `json:"networkBootstrapScript,omitempty"`
 }
 
 type TranspilerPreset struct {

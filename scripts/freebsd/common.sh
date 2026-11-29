@@ -111,6 +111,31 @@ detect_freebsd_release() {
   printf "14.1-RELEASE\n"
 }
 
+detect_go_bin() {
+  if command -v go >/dev/null 2>&1; then
+    command -v go
+    return 0
+  fi
+  best_ver=0
+  best_bin=""
+  for cand in /usr/local/bin/go1*; do
+    [ -x "$cand" ] || continue
+    ver="${cand##*/go}"
+    case "$ver" in
+      *[!0-9]*|"") continue ;;
+    esac
+    if [ "$ver" -gt "$best_ver" ]; then
+      best_ver="$ver"
+      best_bin="$cand"
+    fi
+  done
+  if [ -n "$best_bin" ]; then
+    printf "%s\n" "$best_bin"
+    return 0
+  fi
+  return 1
+}
+
 validate_ident() {
   label="$1"
   val="$2"

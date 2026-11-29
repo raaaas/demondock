@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -18,9 +19,58 @@ type TranspileOptions struct {
 	StartEpairIndex  int
 }
 
-var nonAlnumUnderscore = regexp.MustCompile(`[^a-z0-9_]+`)
-var nonAlnumDash = regexp.MustCompile(`[^a-z0-9-]+`)
-var multiDash = regexp.MustCompile(`-+`)
+var (
+	nonAlnumUnderscore = regexp.MustCompile(`[^a-z0-9_]+`)
+	nonAlnumDash       = regexp.MustCompile(`[^a-z0-9-]+`)
+	multiDash          = regexp.MustCompile(`-+`)
+	reStopSignal       = regexp.MustCompile(`^[A-Z0-9]{1,12}$`)
+	rePortRange        = regexp.MustCompile(`^(\d+)-(\d+)$`)
+	reDockerVar        = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+	reEnvKeyVal        = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))`)
+	reEnvStartsEq      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	reHealthInterval   = regexp.MustCompile(`(?i)--interval=([^\s]+)`)
+	reHealthTimeout    = regexp.MustCompile(`(?i)--timeout=([^\s]+)`)
+	reHealthRetries    = regexp.MustCompile(`(?i)--retries=(\d+)`)
+	reHealthCmd        = regexp.MustCompile(`(?i)\bCMD(?:-SHELL)?\s+`)
+	rePosixUser        = regexp.MustCompile(`^[a-zA-Z0-9._:-]{1,64}$`)
+	reEnvKey           = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	reBuildkitFlags    = regexp.MustCompile(`^(?i)(?:--[a-z0-9-]+=[^\s]+\s+)+`)
+	reApkAdd           = regexp.MustCompile(`(?i)apk\s+(?:--no-cache\s+)?add\s+(?:--no-cache\s+|--virtual\s+\S+\s+)*([^;&|]+)`)
+	reAptInstall       = regexp.MustCompile(`(?i)apt(?:-get)?\s+install\s+(?:-y\s+|--yes\s+|--no-install-recommends\s+|-qq\s+)*([^;&|]+)`)
+)
+
+var linuxToFreeBSDPkg = map[string]string{
+	"nodejs":            "node20",
+	"node":              "node20",
+	"npm":               "npm-node20",
+	"postgresql-client": "postgresql16-client",
+	"postgresql":        "postgresql16-server",
+	"redis-server":      "redis",
+	"redis":             "redis",
+	"python3":           "python311",
+	"py3-pip":           "py311-pip",
+	"python3-pip":       "py311-pip",
+	"nginx":             "nginx",
+	"caddy":             "caddy",
+	"curl":              "curl",
+	"wget":              "wget",
+	"git":               "git-lite",
+	"bash":              "bash",
+	"jq":                "jq",
+	"ca-certificates":   "ca_root_nss",
+	"tzdata":            "zoneinfo",
+	"build-base":        "gmake",
+	"build-essential":   "gmake",
+	"make":              "gmake",
+	"gcc":               "gcc",
+	"g++":               "gcc",
+	"openssl":           "openssl",
+	"sqlite":            "sqlite3",
+	"sqlite3":           "sqlite3",
+	"go":                "go",
+	"golang":            "go",
+	"rust":              "rust",
+}
 
 func SanitizeJailID(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -46,15 +96,142 @@ func SanitizeHostname(raw string) string {
 	return s
 }
 
+func sanitizeMountPath(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := b.String()
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "")
+	}
+	if cleaned == "" {
+		return "/app"
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
+
+func sanitizePosixUser(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.Index(trimmed, ":"); idx > 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	if rePosixUser.MatchString(trimmed) {
+		return trimmed
+	}
+	return "root"
+}
+
+func escapeShellDoubleQuote(val string) string {
+	var b strings.Builder
+	for _, r := range val {
+		switch r {
+		case '\r', '\n', 0:
+			b.WriteByte(' ')
+		case '\\', '"', '$', '`':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func escapeShellSingleQuoteContent(val string) string {
+	var b strings.Builder
+	for _, r := range val {
+		switch r {
+		case '\r', '\n', 0:
+			b.WriteByte(' ')
+		case '\'', '"', '`', '$', '\\':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func escapeSingleQuotedShellArg(val string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ", "\x00", " ").Replace(val)
+	return strings.ReplaceAll(cleaned, `'`, `'\''`)
+}
+
+func normalizeStopSignal(raw string) string {
+	cleaned := strings.ToUpper(strings.TrimSpace(raw))
+	cleaned = strings.Trim(cleaned, `"'`)
+	cleaned = strings.TrimPrefix(cleaned, "SIG")
+	if cleaned == "" || !reStopSignal.MatchString(cleaned) {
+		return ""
+	}
+	return cleaned
+}
+
+func interpolateDockerVars(input string, vars map[string]string) string {
+	if !strings.Contains(input, "$") || len(vars) == 0 {
+		if !strings.Contains(input, "${") {
+			return input
+		}
+	}
+	return reDockerVar.ReplaceAllStringFunc(input, func(full string) string {
+		m := reDockerVar.FindStringSubmatch(full)
+		if len(m) < 4 {
+			return full
+		}
+		key := m[1]
+		if key == "" {
+			key = m[3]
+		}
+		if key != "" {
+			if val, ok := vars[key]; ok && val != "" {
+				return val
+			}
+		}
+		// Check if default syntax ${VAR:-default} or ${VAR-default} was used
+		if m[1] != "" && (strings.Contains(full, ":-") || strings.Contains(full, "-")) {
+			return m[2]
+		}
+		return full
+	})
+}
+
+func mergeVarMaps(maps ...map[string]string) map[string]string {
+	out := map[string]string{}
+	for _, m := range maps {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 func detectLinuxulator(image string) (bool, string) {
-	lower := strings.ToLower(image)
-	if strings.Contains(lower, "debian") ||
-		strings.Contains(lower, "bookworm") ||
+	lower := strings.ToLower(strings.TrimSpace(image))
+	if strings.Contains(lower, "bookworm") ||
+		strings.Contains(lower, "bullseye") ||
+		strings.Contains(lower, "trixie") ||
+		strings.Contains(lower, "buster") ||
 		strings.Contains(lower, "ubuntu") ||
+		strings.Contains(lower, "jammy") ||
+		strings.Contains(lower, "noble") ||
+		strings.Contains(lower, "focal") ||
+		strings.Contains(lower, "debian") ||
 		strings.Contains(lower, "centos") ||
+		strings.Contains(lower, "rockylinux") ||
 		strings.Contains(lower, "rocky") ||
+		strings.Contains(lower, "almalinux") ||
 		strings.Contains(lower, "fedora") ||
-		strings.Contains(lower, "glibc") {
+		strings.Contains(lower, "oraclelinux") ||
+		strings.Contains(lower, "glibc") ||
+		strings.HasSuffix(lower, "-slim") ||
+		strings.Contains(lower, "-slim-") {
 		return true, "linuxulator-c7"
 	}
 	return false, "14.1-RELEASE-base"
@@ -63,11 +240,11 @@ func detectLinuxulator(image string) (bool, string) {
 func inferZfsRecordsize(image, volName, target string) string {
 	joined := strings.ToLower(image + " " + volName + " " + target)
 	switch {
-	case strings.Contains(joined, "postgres") || strings.Contains(joined, "mariadb") || strings.Contains(joined, "mysql"):
+	case strings.Contains(joined, "postgres") || strings.Contains(joined, "pgdata") || strings.Contains(joined, "mariadb") || strings.Contains(joined, "mysql"):
 		return "16k"
-	case strings.Contains(joined, "redis") || strings.Contains(joined, "valkey") || strings.Contains(joined, "etcd"):
+	case strings.Contains(joined, "redis") || strings.Contains(joined, "valkey") || strings.Contains(joined, "etcd") || strings.Contains(joined, "sqlite"):
 		return "8k"
-	case strings.Contains(joined, "media") || strings.Contains(joined, "backup") || strings.Contains(joined, "ftp"):
+	case strings.Contains(joined, "media") || strings.Contains(joined, "backup") || strings.Contains(joined, "ftp") || strings.Contains(joined, "minio"):
 		return "1M"
 	default:
 		return "128k"
@@ -102,43 +279,180 @@ func parseMemoryMB(raw string) int {
 	return out
 }
 
-func parsePortSpec(spec string) *JailPortBinding {
+func parsePortRangeSegment(seg string) []int {
+	s := strings.TrimSpace(seg)
+	if m := rePortRange.FindStringSubmatch(s); m != nil {
+		start, err1 := strconv.Atoi(m[1])
+		end, err2 := strconv.Atoi(m[2])
+		if err1 != nil || err2 != nil || start <= 0 || end < start || start > 65535 {
+			return nil
+		}
+		if end > 65535 {
+			end = 65535
+		}
+		if end > start+31 {
+			end = start + 31 // guard against excessively large ranges
+		}
+		out := make([]int, 0, end-start+1)
+		for p := start; p <= end; p++ {
+			out = append(out, p)
+		}
+		return out
+	}
+	single, err := strconv.Atoi(s)
+	if err != nil || single <= 0 || single > 65535 {
+		return nil
+	}
+	return []int{single}
+}
+
+func parsePortSpecs(spec string) []JailPortBinding {
 	clean := strings.Trim(strings.TrimSpace(spec), `"'`)
 	if clean == "" {
 		return nil
 	}
 	proto := "tcp"
-	if strings.HasSuffix(clean, "/udp") {
+	lower := strings.ToLower(clean)
+	if strings.HasSuffix(lower, "/udp") {
 		proto = "udp"
-		clean = strings.TrimSuffix(clean, "/udp")
-	} else {
-		clean = strings.TrimSuffix(clean, "/tcp")
+		clean = clean[:len(clean)-4]
+	} else if strings.HasSuffix(lower, "/tcp") {
+		proto = "tcp"
+		clean = clean[:len(clean)-4]
 	}
 	parts := strings.Split(clean, ":")
 	hostIP := "0.0.0.0"
-	var hp, jp int
-	var err1, err2 error
+	var hostSeg, jailSeg string
 	switch len(parts) {
 	case 1:
-		hp, err1 = strconv.Atoi(parts[0])
-		jp, err2 = hp, err1
+		hostSeg = parts[0]
+		jailSeg = parts[0]
 	case 2:
-		hp, err1 = strconv.Atoi(parts[0])
-		jp, err2 = strconv.Atoi(parts[1])
+		hostSeg = parts[0]
+		jailSeg = parts[1]
+	case 3:
+		if strings.TrimSpace(parts[0]) != "" {
+			hostIP = strings.TrimSpace(parts[0])
+		}
+		hostSeg = parts[1]
+		jailSeg = parts[2]
 	default:
-		hostIP = parts[0]
-		hp, err1 = strconv.Atoi(parts[1])
-		jp, err2 = strconv.Atoi(parts[2])
-	}
-	if err1 != nil || err2 != nil || hp <= 0 || jp <= 0 {
 		return nil
 	}
-	return &JailPortBinding{
-		HostIP:   hostIP,
-		HostPort: hp,
-		JailPort: jp,
-		Protocol: proto,
+	hostPorts := parsePortRangeSegment(hostSeg)
+	jailPorts := parsePortRangeSegment(jailSeg)
+	if len(hostPorts) == 0 || len(jailPorts) == 0 {
+		return nil
 	}
+	out := make([]JailPortBinding, 0, len(hostPorts))
+	for i, hp := range hostPorts {
+		jp := jailPorts[len(jailPorts)-1]
+		if i < len(jailPorts) {
+			jp = jailPorts[i]
+		}
+		out = append(out, JailPortBinding{
+			HostIP:   hostIP,
+			HostPort: hp,
+			JailPort: jp,
+			Protocol: proto,
+		})
+	}
+	return out
+}
+
+func parseCommandValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		var argv []string
+		if err := json.Unmarshal([]byte(trimmed), &argv); err == nil && len(argv) > 0 {
+			formatted := make([]string, 0, len(argv))
+			for _, part := range argv {
+				if strings.ContainsAny(part, " \t;'\"$") {
+					formatted = append(formatted, `"`+strings.ReplaceAll(part, `"`, `\"`)+`"`)
+				} else {
+					formatted = append(formatted, part)
+				}
+			}
+			return strings.Join(formatted, " ")
+		}
+		// Fallback for single-quoted YAML inline list like ['CMD', 'curl', '-f']
+		inner := strings.Trim(trimmed, "[]")
+		parts := strings.Split(inner, ",")
+		fallback := make([]string, 0, len(parts))
+		for _, p := range parts {
+			tok := strings.Trim(strings.TrimSpace(p), `"'`)
+			if tok != "" {
+				fallback = append(fallback, tok)
+			}
+		}
+		if len(fallback) > 0 {
+			return strings.Join(fallback, " ")
+		}
+	}
+	return trimmed
+}
+
+func parseDockerfileHealthcheck(rest string) *HealthcheckSpec {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" || strings.EqualFold(trimmed, "NONE") {
+		return nil
+	}
+	loc := reHealthCmd.FindStringIndex(trimmed)
+	if loc == nil {
+		return nil
+	}
+	afterCmd := strings.TrimSpace(trimmed[loc[1]:])
+	cmd := parseCommandValue(afterCmd)
+	if cmd == "" {
+		return nil
+	}
+	hc := &HealthcheckSpec{Cmd: cmd}
+	if m := reHealthInterval.FindStringSubmatch(trimmed); m != nil {
+		hc.Interval = m[1]
+	}
+	if m := reHealthTimeout.FindStringSubmatch(trimmed); m != nil {
+		hc.Timeout = m[1]
+	}
+	if m := reHealthRetries.FindStringSubmatch(trimmed); m != nil {
+		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+			hc.Retries = n
+		}
+	}
+	return hc
+}
+
+func mapLinuxPackagesFromRun(cmd string) []string {
+	var pkgs []string
+	seen := map[string]bool{}
+	for _, re := range []*regexp.Regexp{reApkAdd, reAptInstall} {
+		matches := re.FindAllStringSubmatch(cmd, -1)
+		for _, m := range matches {
+			if len(m) < 2 {
+				continue
+			}
+			for _, tok := range strings.Fields(m[1]) {
+				if tok == "" || strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "$") {
+					continue
+				}
+				clean := strings.Trim(strings.Split(tok, "=")[0], `"'`)
+				if clean == "" || clean == "&&" || clean == "||" {
+					continue
+				}
+				mapped := clean
+				if mPkg, ok := linuxToFreeBSDPkg[strings.ToLower(clean)]; ok {
+					mapped = mPkg
+				}
+				if mapped != "" && !seen[mapped] {
+					seen[mapped] = true
+					pkgs = append(pkgs, mapped)
+				}
+			}
+		}
+	}
+	return pkgs
 }
 
 func parseVolumeSpec(spec, zpool, jailID, originImage string) *JailVolumeMount {
@@ -192,36 +506,92 @@ func parseVolumeSpec(spec, zpool, jailID, originImage string) *JailVolumeMount {
 	}
 }
 
+func selectPrimaryEgressNetwork(networks []JailNetworkAttachment) *JailNetworkAttachment {
+	for i := range networks {
+		if !networks[i].InternalOnly {
+			return &networks[i]
+		}
+	}
+	if len(networks) > 0 {
+		return &networks[0]
+	}
+	return nil
+}
+
 func buildRcScript(svc TranspiledServiceSpec) string {
+	requireLine := "NETWORKING LOGIN"
+	if len(svc.DependsOn) > 0 {
+		deps := make([]string, 0, len(svc.DependsOn))
+		for _, d := range svc.DependsOn {
+			deps = append(deps, SanitizeJailID(d))
+		}
+		requireLine = "NETWORKING LOGIN " + strings.Join(deps, " ")
+	}
+
 	restartFlags := ""
 	if svc.RestartPolicy != "no" {
 		restartFlags = " -r -R 3"
 	}
+
 	var envLines []string
 	keys := make([]string, 0, len(svc.Env))
 	for k := range svc.Env {
-		keys = append(keys, k)
+		if reEnvKey.MatchString(k) {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		val := strings.ReplaceAll(svc.Env[k], `"`, `\"`)
-		envLines = append(envLines, fmt.Sprintf(`export %s="%s"`, k, val))
+		envLines = append(envLines, fmt.Sprintf(`export %s="%s"`, k, escapeShellDoubleQuote(svc.Env[k])))
 	}
 	envBlock := ""
 	if len(envLines) > 0 {
-		envBlock = strings.Join(envLines, "\n") + "\n"
+		envBlock = "\n# OCI ENV variables\n" + strings.Join(envLines, "\n") + "\n"
 	}
-	userFlag := ""
-	if svc.User != "" && svc.User != "root" {
-		userFlag = fmt.Sprintf(" -u %s", svc.User)
+
+	safeUser := sanitizePosixUser(svc.User)
+	safeWorkdir := sanitizeMountPath(svc.Workdir)
+	safeStop := normalizeStopSignal(svc.StopSignal)
+	sigStopLine := ""
+	if safeStop != "" {
+		sigStopLine = fmt.Sprintf("\nsig_stop=\"%s\"", safeStop)
 	}
-	workdirCd := ""
-	if svc.Workdir != "" && svc.Workdir != "/" {
-		workdirCd = fmt.Sprintf("cd %s && ", svc.Workdir)
+
+	healthcheckBlock := ""
+	if svc.Healthcheck != nil && strings.TrimSpace(svc.Healthcheck.Cmd) != "" {
+		interval := svc.Healthcheck.Interval
+		if interval == "" {
+			interval = "30s"
+		}
+		timeout := svc.Healthcheck.Timeout
+		if timeout == "" {
+			timeout = "10s"
+		}
+		retries := svc.Healthcheck.Retries
+		if retries <= 0 {
+			retries = 3
+		}
+		healthcheckBlock = fmt.Sprintf(`
+# OCI HEALTHCHECK (interval=%s, timeout=%s, retries=%d)
+extra_commands="healthcheck"
+healthcheck_cmd="%s_healthcheck"
+%s_healthcheck() {
+  /bin/sh -c '%s'
+}`,
+			escapeShellSingleQuoteContent(interval),
+			escapeShellSingleQuoteContent(timeout),
+			retries,
+			svc.RcServiceName,
+			svc.RcServiceName,
+			escapeSingleQuotedShellArg(svc.Healthcheck.Cmd),
+		)
 	}
+
+	safeCmd := escapeShellDoubleQuote(svc.Cmd)
+
 	return fmt.Sprintf(`#!/bin/sh
 # PROVIDE: %s
-# REQUIRE: NETWORKING LOGIN
+# REQUIRE: %s
 # KEYWORD: shutdown
 # Generated by DaemonDeck Go Backend (BSD rc.subr + daemon(8) supervisor)
 
@@ -230,29 +600,57 @@ func buildRcScript(svc TranspiledServiceSpec) string {
 name="%s"
 rcvar="${name}_enable"
 pidfile="/var/run/${name}.pid"
+logfile="/var/log/${name}.log"
 command="/usr/sbin/daemon"
-%scommand_args="-f%s%s -P ${pidfile} -o /var/log/${name}.log -- /bin/sh -c '%s%s'"
+%s_chdir="%s"
+%s_user="%s"%s
+%scommand_args="-f%s -P ${pidfile} -t ${name} -o ${logfile} -- %s"
+
+start_precmd="%s_prestart"
+%s_prestart() {
+  mkdir -p "%s" /var/run /var/log
+  touch "${logfile}"
+  chown "${%s_user}" "${logfile}" 2>/dev/null || true
+}%s
 
 load_rc_config $name
 : ${%s_enable:="YES"}
 run_rc_command "$1"`,
 		svc.RcServiceName,
+		requireLine,
 		svc.RcServiceName,
+		svc.RcServiceName,
+		safeWorkdir,
+		svc.RcServiceName,
+		safeUser,
+		sigStopLine,
 		envBlock,
 		restartFlags,
-		userFlag,
-		workdirCd,
-		strings.ReplaceAll(svc.Cmd, `'`, `'\''`),
+		safeCmd,
+		svc.RcServiceName,
+		svc.RcServiceName,
+		safeWorkdir,
+		svc.RcServiceName,
+		healthcheckBlock,
 		svc.RcServiceName,
 	)
 }
 
 func buildJailConf(svc TranspiledServiceSpec, zpool string) string {
+	jailRoot := fmt.Sprintf("/%s/jails/%s/root", zpool, svc.ServiceName)
+	var defaultRouteNet *JailNetworkAttachment
+	for i := range svc.Networks {
+		if !svc.Networks[i].InternalOnly {
+			defaultRouteNet = &svc.Networks[i]
+			break
+		}
+	}
+
 	var lines []string
 	lines = append(lines, fmt.Sprintf("# FreeBSD VNET Jail definition (%s)", svc.OriginImage))
 	lines = append(lines, fmt.Sprintf("%s {", svc.JailName))
 	lines = append(lines, fmt.Sprintf(`  host.hostname = "%s";`, svc.Hostname))
-	lines = append(lines, fmt.Sprintf(`  path = "/%s/jails/%s/root";`, zpool, svc.ServiceName))
+	lines = append(lines, fmt.Sprintf(`  path = "%s";`, jailRoot))
 	lines = append(lines, `  vnet = "new";`)
 	for i, n := range svc.Networks {
 		if i == 0 {
@@ -266,22 +664,49 @@ func buildJailConf(svc TranspiledServiceSpec, zpool string) string {
 	lines = append(lines, `  devfs_ruleset = 5;`)
 	lines = append(lines, `  enforce_statfs = 2;`)
 	lines = append(lines, `  securelevel = 2;`)
+	if svc.ReadOnlyRoot {
+		lines = append(lines, `  # Read-only rootfs enforced via ZFS dataset`)
+		lines = append(lines, fmt.Sprintf(`  exec.prestart += "zfs set readonly=on %s/jails/%s/root";`, zpool, svc.ServiceName))
+	}
 	if svc.Linuxulator {
 		lines = append(lines, `  linux = "new";`)
-		lines = append(lines, `  mount.linprocfs;`)
-		lines = append(lines, `  mount.linsysfs;`)
+		lines = append(lines, fmt.Sprintf(`  mount += "linprocfs %s/compat/linux/proc linprocfs rw 0 0";`, jailRoot))
+		lines = append(lines, fmt.Sprintf(`  mount += "linsysfs %s/compat/linux/sys linsysfs rw 0 0";`, jailRoot))
 	}
+	lines = append(lines, `  exec.prestart += "sysctl -q net.inet.ip.forwarding=1";`)
 	for _, n := range svc.Networks {
 		epairBase := strings.TrimSuffix(n.EpairHost, "a")
-		lines = append(lines, fmt.Sprintf(`  exec.prestart += "ifconfig %s create up && ifconfig %s addm %s";`, epairBase, n.Bridge, n.EpairHost))
-		lines = append(lines, fmt.Sprintf(`  exec.start += "ifconfig %s inet %s/24 up";`, n.EpairJail, n.IP))
-		lines = append(lines, fmt.Sprintf(`  exec.poststop += "ifconfig %s destroy || true";`, n.EpairHost))
+		lines = append(lines, fmt.Sprintf(`  exec.prestart += "ifconfig %s >/dev/null 2>&1 || ifconfig %s create inet %s/24 description '%s' up";`, n.Bridge, n.Bridge, n.Gateway, escapeShellSingleQuoteContent(n.NetworkName)))
+		lines = append(lines, fmt.Sprintf(`  exec.prestart += "ifconfig %s create && ifconfig %s up && ifconfig %s addm %s";`, epairBase, n.EpairHost, n.Bridge, n.EpairHost))
 	}
-	if len(svc.Networks) > 0 && !svc.Networks[0].InternalOnly {
-		lines = append(lines, fmt.Sprintf(`  exec.start += "route add default %s";`, svc.Networks[0].Gateway))
+	if len(svc.HostsEntries) > 0 {
+		escaped := make([]string, 0, len(svc.HostsEntries))
+		for _, h := range svc.HostsEntries {
+			s := escapeShellSingleQuoteContent(h)
+			if s != "" {
+				escaped = append(escaped, s)
+			}
+		}
+		if len(escaped) > 0 {
+			lines = append(lines, `  # Auto-configured Docker-compatible service discovery (/etc/hosts)`)
+			lines = append(lines, fmt.Sprintf(`  exec.prestart += "printf '%s\n' > %s/etc/hosts";`, strings.Join(escaped, `\n`), jailRoot))
+		}
+	}
+	if defaultRouteNet != nil {
+		lines = append(lines, fmt.Sprintf(`  exec.prestart += "printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > %s/etc/resolv.conf";`, jailRoot))
+	}
+	lines = append(lines, `  exec.start += "ifconfig lo0 127.0.0.1/8 up";`)
+	for _, n := range svc.Networks {
+		lines = append(lines, fmt.Sprintf(`  exec.start += "ifconfig %s inet %s/24 up";`, n.EpairJail, n.IP))
+	}
+	if defaultRouteNet != nil {
+		lines = append(lines, fmt.Sprintf(`  exec.start += "route add default %s";`, defaultRouteNet.Gateway))
 	}
 	lines = append(lines, `  exec.start += "/bin/sh /etc/rc";`)
 	lines = append(lines, `  exec.stop = "/bin/sh /etc/rc.shutdown";`)
+	for _, n := range svc.Networks {
+		lines = append(lines, fmt.Sprintf(`  exec.poststop += "ifconfig %s destroy 2>/dev/null || true";`, n.EpairHost))
+	}
 	lines = append(lines, fmt.Sprintf(`  rctl.pcpu = "%d%%";`, svc.CPULimitPct))
 	lines = append(lines, fmt.Sprintf(`  rctl.memoryuse = "%dM";`, svc.MemLimitMB))
 	lines = append(lines, "}")
@@ -295,12 +720,28 @@ func buildFstabConf(svc TranspiledServiceSpec, zpool string) string {
 		return strings.Join(lines, "\n")
 	}
 	for _, v := range svc.Volumes {
-		dst := fmt.Sprintf("/%s/jails/%s/root%s", zpool, svc.ServiceName, v.Target)
+		dst := fmt.Sprintf("/%s/jails/%s/root%s", zpool, svc.ServiceName, sanitizeMountPath(v.Target))
 		if v.Kind == "tmpfs" {
-			lines = append(lines, fmt.Sprintf("tmpfs\t%s\ttmpfs\trw,size=256M\t0\t0", dst))
+			lines = append(lines, fmt.Sprintf("tmpfs\t%s\ttmpfs\trw,size=256m\t0\t0", dst))
 		} else {
-			lines = append(lines, fmt.Sprintf("%s\t%s\tnullfs\t%s\t0\t0", v.Source, dst, v.Mode))
+			mode := "rw"
+			if v.Mode == "ro" {
+				mode = "ro"
+			}
+			lines = append(lines, fmt.Sprintf("%s\t%s\tnullfs\t%s\t0\t0", sanitizeMountPath(v.Source), dst, mode))
 		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildNetworkBootstrapScript(bridges []VnetBridge) string {
+	lines := []string{
+		"# Auto-configured FreeBSD if_bridge(4) & IP forwarding (Docker network parity)",
+		`sysrc gateway_enable="YES"`,
+		"sysctl -q net.inet.ip.forwarding=1",
+	}
+	for _, b := range bridges {
+		lines = append(lines, fmt.Sprintf(`ifconfig %s >/dev/null 2>&1 || ifconfig %s create inet %s/24 mtu %d description "%s" up`, b.BridgeIface, b.BridgeIface, b.Gateway, b.MTU, escapeShellDoubleQuote(b.Name)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -331,72 +772,221 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 		epairIdx = 200
 	}
 
+	// Merge backslash line continuations and skip comments
+	rawLines := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
+	var logicalLines []string
+	var buf strings.Builder
+	for _, rawLine := range rawLines {
+		trimmed := strings.TrimSpace(rawLine)
+		if buf.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+			continue
+		}
+		if buf.Len() > 0 && strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.HasSuffix(trimmed, `\`) {
+			buf.WriteString(strings.TrimSuffix(trimmed, `\`))
+			buf.WriteByte(' ')
+		} else {
+			buf.WriteString(trimmed)
+			if s := strings.TrimSpace(buf.String()); s != "" {
+				logicalLines = append(logicalLines, s)
+			}
+			buf.Reset()
+		}
+	}
+	if s := strings.TrimSpace(buf.String()); s != "" {
+		logicalLines = append(logicalLines, s)
+	}
+
+	globalArgs := map[string]string{}
+	stageArgs := map[string]string{}
+	var buildStages []string
+	stageCount := 0
+
 	var originImage string
 	workdir := "/app"
 	user := "root"
-	cmd := "/bin/sh /etc/rc"
+	entrypoint := ""
+	cmd := ""
+	stopSignal := ""
+	var healthcheck *HealthcheckSpec
 	env := map[string]string{}
+	var pkgInstalls []string
+	pkgSeen := map[string]bool{}
 	var ports []JailPortBinding
-	var volumes []JailVolumeMount
+	var rawVolumes []string
 	var runCmds []string
 	var copies []CopyDirective
 
-	for _, rawLine := range strings.Split(source, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
+	currentVars := func() map[string]string {
+		return mergeVarMaps(globalArgs, stageArgs, env)
+	}
+
+	for _, line := range logicalLines {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
 		instr := strings.ToUpper(fields[0])
 		rest := strings.TrimSpace(line[len(fields[0]):])
+
 		switch instr {
 		case "FROM":
-			originImage = fields[1]
-		case "WORKDIR":
-			workdir = fields[1]
-		case "USER":
-			user = fields[1]
-		case "ENV":
-			if strings.Contains(rest, "=") {
-				kv := strings.SplitN(rest, "=", 2)
-				env[strings.TrimSpace(kv[0])] = strings.Trim(strings.TrimSpace(kv[1]), `"'`)
-			} else if len(fields) >= 3 {
-				env[fields[1]] = strings.Join(fields[2:], " ")
+			tokens := strings.Fields(rest)
+			idx := 0
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "--") {
+				idx++
 			}
-		case "EXPOSE":
-			for _, tok := range fields[1:] {
-				if p := parsePortSpec(tok); p != nil {
-					ports = append(ports, *p)
-				}
+			if idx >= len(tokens) {
+				res.Errors = append(res.Errors, "FROM directive requires a base image.")
+				continue
 			}
-		case "VOLUME":
-			cleaned := strings.NewReplacer("[", "", "]", "", `"`, "", "'", "", ",", " ").Replace(rest)
-			for _, target := range strings.Fields(cleaned) {
-				if v := parseVolumeSpec(target, zpool, SanitizeJailID(opts.DefaultJailName), originImage); v != nil {
-					volumes = append(volumes, *v)
-				}
+			imageToken := interpolateDockerVars(tokens[idx], globalArgs)
+			stageCount++
+			stageLabel := imageToken
+			if idx+2 < len(tokens) && strings.EqualFold(tokens[idx+1], "AS") {
+				stageLabel = fmt.Sprintf("%s (%s)", tokens[idx+2], imageToken)
 			}
-		case "RUN":
-			runCmds = append(runCmds, rest)
-		case "COPY", "ADD":
-			if len(fields) >= 3 {
-				copies = append(copies, CopyDirective{Src: fields[1], Dest: fields[len(fields)-1]})
+			buildStages = append(buildStages, stageLabel)
+			if stageCount > 1 {
+				// Multi-stage build: reset runtime-stage directives so builder stage does not leak
+				stageArgs = map[string]string{}
+				workdir = "/app"
+				user = "root"
+				entrypoint = ""
+				cmd = ""
+				stopSignal = ""
+				healthcheck = nil
+				env = map[string]string{}
+				pkgInstalls = nil
+				pkgSeen = map[string]bool{}
+				ports = nil
+				rawVolumes = nil
+				runCmds = nil
+				copies = nil
 			}
-		case "CMD", "ENTRYPOINT":
-			if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
-				inner := strings.Trim(rest, "[]")
-				parts := strings.Split(inner, ",")
-				var argv []string
-				for _, p := range parts {
-					argv = append(argv, strings.Trim(strings.TrimSpace(p), `"'`))
-				}
-				cmd = strings.Join(argv, " ")
+			originImage = imageToken
+
+		case "ARG":
+			eqIdx := strings.Index(rest, "=")
+			var k, v string
+			if eqIdx >= 0 {
+				k = strings.TrimSpace(rest[:eqIdx])
+				v = strings.Trim(strings.TrimSpace(rest[eqIdx+1:]), `"'`)
 			} else {
-				cmd = rest
+				k = strings.TrimSpace(rest)
 			}
+			if k != "" {
+				if stageCount == 0 {
+					globalArgs[k] = v
+				} else {
+					if v == "" {
+						v = globalArgs[k]
+					}
+					stageArgs[k] = v
+				}
+			}
+
+		case "WORKDIR":
+			workdir = interpolateDockerVars(rest, currentVars())
+
+		case "USER":
+			rawUser := interpolateDockerVars(rest, currentVars())
+			user = sanitizePosixUser(rawUser)
+
+		case "ENV":
+			vars := currentVars()
+			if reEnvStartsEq.MatchString(rest) {
+				matches := reEnvKeyVal.FindAllStringSubmatch(rest, -1)
+				for _, m := range matches {
+					rawVal := m[2]
+					if rawVal == "" && m[3] != "" {
+						rawVal = m[3]
+					} else if rawVal == "" && m[4] != "" {
+						rawVal = m[4]
+					}
+					env[m[1]] = interpolateDockerVars(rawVal, vars)
+				}
+			} else if len(fields) >= 3 {
+				k := fields[1]
+				valIdx := strings.Index(rest, k)
+				rawVal := strings.TrimSpace(rest[valIdx+len(k):])
+				rawVal = strings.Trim(rawVal, `"'`)
+				env[k] = interpolateDockerVars(rawVal, vars)
+			}
+
+		case "EXPOSE":
+			interpolated := interpolateDockerVars(rest, currentVars())
+			for _, tok := range strings.Fields(interpolated) {
+				for _, p := range parsePortSpecs(tok) {
+					dup := false
+					for _, ex := range ports {
+						if ex.HostPort == p.HostPort && ex.Protocol == p.Protocol {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						ports = append(ports, p)
+					}
+				}
+			}
+
+		case "VOLUME":
+			interpolated := interpolateDockerVars(rest, currentVars())
+			cleaned := strings.NewReplacer("[", "", "]", "", `"`, "", "'", "", ",", " ").Replace(interpolated)
+			for _, target := range strings.Fields(cleaned) {
+				if target != "" {
+					rawVolumes = append(rawVolumes, target)
+				}
+			}
+
+		case "RUN":
+			cleanedRun := strings.TrimSpace(reBuildkitFlags.ReplaceAllString(rest, ""))
+			if cleanedRun != "" {
+				interpolated := interpolateDockerVars(cleanedRun, currentVars())
+				runCmds = append(runCmds, interpolated)
+				for _, pkg := range mapLinuxPackagesFromRun(interpolated) {
+					if !pkgSeen[pkg] {
+						pkgSeen[pkg] = true
+						pkgInstalls = append(pkgInstalls, pkg)
+					}
+				}
+			}
+
+		case "COPY", "ADD":
+			rawTokens := strings.Fields(rest)
+			fromStage := ""
+			var pathTokens []string
+			for _, t := range rawTokens {
+				if strings.HasPrefix(t, "--from=") {
+					fromStage = strings.TrimPrefix(t, "--from=")
+				} else if strings.HasPrefix(t, "--") {
+					continue
+				} else {
+					pathTokens = append(pathTokens, interpolateDockerVars(t, currentVars()))
+				}
+			}
+			if len(pathTokens) >= 2 {
+				copies = append(copies, CopyDirective{
+					Src:       strings.Join(pathTokens[:len(pathTokens)-1], " "),
+					Dest:      pathTokens[len(pathTokens)-1],
+					FromStage: fromStage,
+				})
+			}
+
+		case "ENTRYPOINT":
+			entrypoint = parseCommandValue(rest)
+
+		case "CMD":
+			cmd = parseCommandValue(rest)
+
+		case "STOPSIGNAL":
+			stopSignal = normalizeStopSignal(interpolateDockerVars(rest, currentVars()))
+
+		case "HEALTHCHECK":
+			healthcheck = parseDockerfileHealthcheck(interpolateDockerVars(rest, currentVars()))
 		}
 	}
 
@@ -413,9 +1003,17 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 	}
 	serviceSlug := SanitizeHostname(nameBase)
 	jailID := SanitizeJailID(serviceSlug)
+	hostname := serviceSlug + ".datacenter.internal"
 	linuxulator, baseTpl := detectLinuxulator(originImage)
 	if opts.BaseRelease != "" && !linuxulator {
 		baseTpl = opts.BaseRelease
+	}
+
+	var volumes []JailVolumeMount
+	for _, target := range rawVolumes {
+		if v := parseVolumeSpec(target, zpool, jailID, originImage); v != nil {
+			volumes = append(volumes, *v)
+		}
 	}
 
 	bridge := VnetBridge{
@@ -439,26 +1037,63 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 		InternalOnly: false,
 	}
 
+	hostsEntries := []string{
+		fmt.Sprintf("127.0.0.1 localhost %s %s", hostname, serviceSlug),
+		fmt.Sprintf("%s host.docker.internal host.bsd.internal", bridge.Gateway),
+		fmt.Sprintf("%s %s %s", netAtt.IP, serviceSlug, hostname),
+	}
+
 	var pfLines []string
 	for _, p := range ports {
-		pfLines = append(pfLines, fmt.Sprintf("rdr pass on $ext_if proto %s to ($ext_if) port %d -> %s port %d # %s", p.Protocol, p.HostPort, netAtt.IP, p.JailPort, jailID))
+		bindTarget := "$ext_if"
+		if p.HostIP == "127.0.0.1" {
+			bindTarget = "lo0"
+		}
+		pfLines = append(pfLines, fmt.Sprintf("rdr pass on %s proto %s to (%s) port %d -> %s port %d # %s", bindTarget, p.Protocol, bindTarget, p.HostPort, netAtt.IP, p.JailPort, jailID))
+	}
+
+	fullCmd := strings.TrimSpace(strings.TrimSpace(entrypoint) + " " + strings.TrimSpace(cmd))
+	if fullCmd == "" {
+		fullCmd = "/bin/sh /etc/rc"
+	}
+	if pkgInstalls == nil {
+		pkgInstalls = []string{}
+	}
+	if runCmds == nil {
+		runCmds = []string{}
+	}
+	if copies == nil {
+		copies = []CopyDirective{}
+	}
+	if volumes == nil {
+		volumes = []JailVolumeMount{}
+	}
+	if ports == nil {
+		ports = []JailPortBinding{}
+	}
+	if pfLines == nil {
+		pfLines = []string{}
 	}
 
 	svc := TranspiledServiceSpec{
 		ServiceName:    serviceSlug,
 		JailName:       jailID,
-		Hostname:       serviceSlug + ".datacenter.internal",
+		Hostname:       hostname,
 		OriginImage:    originImage,
 		BaseTemplate:   baseTpl,
 		Linuxulator:    linuxulator,
 		RestartPolicy:  "unless-stopped",
 		User:           user,
 		Workdir:        workdir,
-		Cmd:            cmd,
+		Cmd:            fullCmd,
 		Env:            env,
-		PkgInstalls:    []string{},
+		PkgInstalls:    pkgInstalls,
 		RunCommands:    runCmds,
 		CopyDirectives: copies,
+		BuildStages:    buildStages,
+		StopSignal:     stopSignal,
+		Healthcheck:    healthcheck,
+		HostsEntries:   hostsEntries,
 		CPULimitPct:    200,
 		MemLimitMB:     4096,
 		DependsOn:      []string{},
@@ -498,8 +1133,7 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 		}
 	}
 
-	var zfsLines []string
-	zfsLines = append(zfsLines, "#!/bin/sh", "set -eu")
+	zfsLines := []string{"#!/bin/sh", "set -eu"}
 	for _, d := range datasets {
 		zfsLines = append(zfsLines, fmt.Sprintf("zfs create -p -o compression=%s -o recordsize=%s -o quota=%dG %s", d.Compression, d.Recordsize, d.QuotaGB, d.Name))
 	}
@@ -514,6 +1148,7 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 	res.CombinedFstab = svc.FstabConf
 	res.CombinedPfRules = strings.Join(append([]string{"# PF NAT & RDR Rules", "nat on $ext_if from 10.240.0.0/24 to any -> ($ext_if)"}, pfLines...), "\n")
 	res.ZfsProvisionScript = strings.Join(zfsLines, "\n")
+	res.NetworkBootstrapScript = buildNetworkBootstrapScript(res.Networks)
 	return res
 }
 
@@ -524,12 +1159,18 @@ type rawComposeService struct {
 	ReadOnly    bool
 	User        string
 	Workdir     string
+	Entrypoint  string
 	Command     string
+	StopSignal  string
+	Healthcheck *HealthcheckSpec
+	HealthOff   bool
 	Ports       []string
 	Volumes     []string
 	Tmpfs       []string
 	Networks    []string
+	NetAliases  map[string][]string
 	DependsOn   []string
+	ExtraHosts  []string
 	Env         map[string]string
 	CPUs        float64
 	Memory      string
@@ -545,6 +1186,60 @@ func indentOf(line string) int {
 		}
 	}
 	return n
+}
+
+func stripYAMLInlineComment(val string) string {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(val); i++ {
+		ch := val[i]
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if ch == '#' && !inSingle && !inDouble && (i == 0 || val[i-1] == ' ' || val[i-1] == '\t') {
+			return strings.TrimSpace(val[:i])
+		}
+	}
+	return strings.TrimSpace(val)
+}
+
+func parseComposeHealthcheckTest(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		var arr []string
+		if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr) > 0 {
+			first := strings.ToUpper(strings.TrimSpace(arr[0]))
+			if first == "NONE" {
+				return ""
+			}
+			if (first == "CMD" || first == "CMD-SHELL") && len(arr) > 1 {
+				arr = arr[1:]
+			}
+			formatted := make([]string, 0, len(arr))
+			for _, part := range arr {
+				if strings.ContainsAny(part, " \t;'\"$") {
+					formatted = append(formatted, `"`+strings.ReplaceAll(part, `"`, `\"`)+`"`)
+				} else {
+					formatted = append(formatted, part)
+				}
+			}
+			return strings.Join(formatted, " ")
+		}
+	}
+	return strings.Trim(trimmed, `"'`)
+}
+
+func appendUniqueString(slice []string, item string) []string {
+	for _, s := range slice {
+		if s == item {
+			return slice
+		}
+	}
+	return append(slice, item)
 }
 
 func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult {
@@ -578,13 +1273,15 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 	section := ""
 	currentSvcName := ""
 	currentSvcSub := ""
+	currentSvcNet := ""
+	inSvcNetAliases := false
 	currentNetName := ""
 	svcOrder := []string{}
 	servicesMap := map[string]*rawComposeService{}
 	netInternal := map[string]bool{}
 	netOrder := []string{}
 
-	lines := strings.Split(source, "\n")
+	lines := strings.Split(strings.ReplaceAll(source, "\r\n", "\n"), "\n")
 	for _, raw := range lines {
 		if strings.TrimSpace(raw) == "" || strings.HasPrefix(strings.TrimSpace(raw), "#") {
 			continue
@@ -599,10 +1296,12 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 		if ind == 0 {
 			currentSvcName = ""
 			currentSvcSub = ""
+			currentSvcNet = ""
+			inSvcNetAliases = false
 			currentNetName = ""
 			switch {
 			case strings.HasPrefix(trimmed, "name:"):
-				val := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "name:")), `"'`)
+				val := strings.Trim(stripYAMLInlineComment(strings.TrimPrefix(trimmed, "name:")), `"'`)
 				if stackName == "" && val != "" {
 					stackName = val
 				}
@@ -619,19 +1318,25 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 		}
 
 		if section == "services" {
-			if ind == 2 && strings.HasSuffix(trimmed, ":") {
-				currentSvcName = strings.TrimSuffix(trimmed, ":")
-				currentSvcSub = ""
-				if _, ok := servicesMap[currentSvcName]; !ok {
-					servicesMap[currentSvcName] = &rawComposeService{
-						Restart: "unless-stopped",
-						User:    "root",
-						Workdir: "/app",
-						Env:     map[string]string{},
-						CPUs:    1.0,
-						Memory:  "2G",
+			if ind == 2 && strings.Contains(trimmed, ":") {
+				keyPart := strings.TrimSpace(strings.SplitN(trimmed, ":", 2)[0])
+				if keyPart != "" {
+					currentSvcName = keyPart
+					currentSvcSub = ""
+					currentSvcNet = ""
+					inSvcNetAliases = false
+					if _, ok := servicesMap[currentSvcName]; !ok {
+						servicesMap[currentSvcName] = &rawComposeService{
+							Restart:    "unless-stopped",
+							User:       "root",
+							Workdir:    "/app",
+							Env:        map[string]string{},
+							NetAliases: map[string][]string{},
+							CPUs:       1.0,
+							Memory:     "2G",
+						}
+						svcOrder = append(svcOrder, currentSvcName)
 					}
-					svcOrder = append(svcOrder, currentSvcName)
 				}
 				continue
 			}
@@ -644,9 +1349,11 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 				key := strings.TrimSpace(kv[0])
 				val := ""
 				if len(kv) == 2 {
-					val = strings.Trim(strings.TrimSpace(kv[1]), `"'`)
+					val = strings.Trim(stripYAMLInlineComment(kv[1]), `"'`)
 				}
 				currentSvcSub = key
+				currentSvcNet = ""
+				inSvcNetAliases = false
 				switch key {
 				case "image":
 					svc.Image = val
@@ -658,23 +1365,30 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 					svc.ReadOnly = val == "true"
 				case "user":
 					if val != "" {
-						svc.User = val
+						svc.User = sanitizePosixUser(val)
 					}
 				case "working_dir":
 					if val != "" {
 						svc.Workdir = val
 					}
+				case "entrypoint":
+					if val != "" {
+						svc.Entrypoint = parseCommandValue(stripYAMLInlineComment(kv[1]))
+					}
 				case "command":
 					if val != "" {
-						cleaned := strings.NewReplacer("[", "", "]", "", `"`, "", "'", "").Replace(val)
-						svc.Command = strings.Join(strings.Split(cleaned, ","), " ")
+						svc.Command = parseCommandValue(stripYAMLInlineComment(kv[1]))
+					}
+				case "stop_signal", "stopsignal":
+					if val != "" {
+						svc.StopSignal = normalizeStopSignal(val)
 					}
 				case "networks":
 					if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
 						for _, item := range strings.Split(strings.Trim(val, "[]"), ",") {
 							n := strings.Trim(strings.TrimSpace(item), `"'`)
 							if n != "" {
-								svc.Networks = append(svc.Networks, n)
+								svc.Networks = appendUniqueString(svc.Networks, n)
 							}
 						}
 					}
@@ -683,7 +1397,7 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 			}
 			if ind >= 6 {
 				if strings.HasPrefix(trimmed, "- ") {
-					item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
+					item := strings.Trim(stripYAMLInlineComment(strings.TrimPrefix(trimmed, "- ")), `"'`)
 					switch currentSvcSub {
 					case "ports":
 						svc.Ports = append(svc.Ports, item)
@@ -692,21 +1406,90 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 					case "tmpfs":
 						svc.Tmpfs = append(svc.Tmpfs, item)
 					case "networks":
-						svc.Networks = append(svc.Networks, item)
+						if inSvcNetAliases && currentSvcNet != "" {
+							svc.NetAliases[currentSvcNet] = appendUniqueString(svc.NetAliases[currentSvcNet], item)
+						} else if item != "" {
+							svc.Networks = appendUniqueString(svc.Networks, item)
+						}
 					case "depends_on":
-						svc.DependsOn = append(svc.DependsOn, item)
+						if item != "" {
+							svc.DependsOn = appendUniqueString(svc.DependsOn, item)
+						}
+					case "extra_hosts":
+						if item != "" {
+							svc.ExtraHosts = append(svc.ExtraHosts, item)
+						}
 					case "environment":
 						if idx := strings.Index(item, "="); idx > 0 {
-							svc.Env[item[:idx]] = item[idx+1:]
+							svc.Env[strings.TrimSpace(item[:idx])] = item[idx+1:]
+						}
+					case "healthcheck":
+						if svc.Healthcheck == nil {
+							svc.Healthcheck = &HealthcheckSpec{}
+						}
+						upper := strings.ToUpper(item)
+						if upper == "NONE" {
+							svc.HealthOff = true
+						} else if upper != "CMD" && upper != "CMD-SHELL" && item != "" {
+							part := item
+							if strings.ContainsAny(part, " \t;'\"$") {
+								part = `"` + strings.ReplaceAll(part, `"`, `\"`) + `"`
+							}
+							if svc.Healthcheck.Cmd == "" {
+								svc.Healthcheck.Cmd = part
+							} else {
+								svc.Healthcheck.Cmd += " " + part
+							}
 						}
 					}
 				} else if strings.Contains(trimmed, ":") {
 					kv := strings.SplitN(trimmed, ":", 2)
 					k := strings.TrimSpace(kv[0])
-					v := strings.Trim(strings.TrimSpace(kv[1]), `"'`)
+					rawVal := stripYAMLInlineComment(kv[1])
+					v := strings.Trim(rawVal, `"'`)
 					switch {
 					case currentSvcSub == "environment":
 						svc.Env[k] = v
+					case currentSvcSub == "depends_on" && ind == 6:
+						if k != "" {
+							svc.DependsOn = appendUniqueString(svc.DependsOn, k)
+						}
+					case currentSvcSub == "networks" && ind == 6:
+						if k != "" {
+							currentSvcNet = k
+							inSvcNetAliases = false
+							svc.Networks = appendUniqueString(svc.Networks, k)
+						}
+					case currentSvcSub == "networks" && ind >= 8 && k == "aliases":
+						inSvcNetAliases = true
+						if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") && currentSvcNet != "" {
+							for _, a := range strings.Split(strings.Trim(v, "[]"), ",") {
+								alias := strings.Trim(strings.TrimSpace(a), `"'`)
+								if alias != "" {
+									svc.NetAliases[currentSvcNet] = appendUniqueString(svc.NetAliases[currentSvcNet], alias)
+								}
+							}
+						}
+					case currentSvcSub == "healthcheck":
+						if svc.Healthcheck == nil {
+							svc.Healthcheck = &HealthcheckSpec{}
+						}
+						switch k {
+						case "test":
+							svc.Healthcheck.Cmd = parseComposeHealthcheckTest(rawVal)
+						case "interval":
+							svc.Healthcheck.Interval = v
+						case "timeout":
+							svc.Healthcheck.Timeout = v
+						case "retries":
+							if n, err := strconv.Atoi(v); err == nil && n > 0 {
+								svc.Healthcheck.Retries = n
+							}
+						case "disable":
+							if strings.EqualFold(v, "true") {
+								svc.HealthOff = true
+							}
+						}
 					case k == "cpus":
 						if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
 							svc.CPUs = f
@@ -719,15 +1502,18 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 				}
 			}
 		} else if section == "networks" {
-			if ind == 2 && strings.HasSuffix(trimmed, ":") {
-				currentNetName = strings.TrimSuffix(trimmed, ":")
-				if _, exists := netInternal[currentNetName]; !exists {
-					netInternal[currentNetName] = false
-					netOrder = append(netOrder, currentNetName)
+			if ind == 2 && strings.Contains(trimmed, ":") {
+				netKey := strings.TrimSpace(strings.SplitN(trimmed, ":", 2)[0])
+				if netKey != "" {
+					currentNetName = netKey
+					if _, exists := netInternal[currentNetName]; !exists {
+						netInternal[currentNetName] = false
+						netOrder = append(netOrder, currentNetName)
+					}
 				}
 			} else if ind >= 4 && currentNetName != "" && strings.HasPrefix(trimmed, "internal:") {
-				val := strings.TrimSpace(strings.TrimPrefix(trimmed, "internal:"))
-				netInternal[currentNetName] = val == "true"
+				val := strings.Trim(stripYAMLInlineComment(strings.TrimPrefix(trimmed, "internal:")), `"'`)
+				netInternal[currentNetName] = strings.EqualFold(val, "true")
 			}
 		}
 	}
@@ -784,28 +1570,22 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 		bridges = append(bridges, b)
 	}
 
-	datasetSeen := map[string]bool{}
-	var datasets []ZfsDataset
-	var jailConfs, rcScripts, fstabs, pfLines []string
-	pfLines = append(pfLines, "# PF Multi-Bridge VNET Isolation Rules")
+	// Pass 1: allocate VNET attachments, volumes, ports, and service drafts
+	type composeServiceDraft struct {
+		rawKey     string
+		spec       TranspiledServiceSpec
+		netAliases map[string][]string
+		extraHosts []string
+	}
+	drafts := make([]composeServiceDraft, 0, len(svcOrder))
 
-	for _, b := range bridges {
-		if b.InternalOnly {
-			pfLines = append(pfLines, fmt.Sprintf("block out quick on %s from %s to ! %s # Internal-only VNET isolation for %s", b.BridgeIface, b.Subnet, b.Subnet, b.Name))
-		} else {
-			pfLines = append(pfLines, fmt.Sprintf("nat on $ext_if from %s to any -> ($ext_if) # Outbound NAT for %s", b.Subnet, b.Name))
-		}
-	}
-	for i := 0; i < len(bridges); i++ {
-		for j := i + 1; j < len(bridges); j++ {
-			pfLines = append(pfLines, fmt.Sprintf("block in quick on %s from %s to %s # Cross-bridge isolation", bridges[i].BridgeIface, bridges[i].Subnet, bridges[j].Subnet))
-		}
-	}
+	var rdrPfLines []string
 
 	for svcIdx, sName := range svcOrder {
 		rawSvc := servicesMap[sName]
 		slug := SanitizeHostname(sName)
 		jailID := SanitizeJailID(slug)
+		hostname := fmt.Sprintf("%s.%s.internal", slug, stackName)
 		origin := rawSvc.Image
 		if origin == "" {
 			origin = "alpine:3.19"
@@ -849,29 +1629,53 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 				Kind:       "tmpfs",
 			})
 		}
+		if vols == nil {
+			vols = []JailVolumeMount{}
+		}
 
+		targetNet := selectPrimaryEgressNetwork(attachments)
 		var ports []JailPortBinding
 		var svcPf []string
 		for _, pSpec := range rawSvc.Ports {
-			if p := parsePortSpec(pSpec); p != nil {
-				ports = append(ports, *p)
-				if len(attachments) > 0 {
-					rule := fmt.Sprintf("rdr pass on $ext_if proto %s to ($ext_if) port %d -> %s port %d # %s", p.Protocol, p.HostPort, attachments[0].IP, p.JailPort, jailID)
+			for _, p := range parsePortSpecs(pSpec) {
+				ports = append(ports, p)
+				if targetNet != nil {
+					bindTarget := "$ext_if"
+					if p.HostIP == "127.0.0.1" {
+						bindTarget = "lo0"
+					}
+					rule := fmt.Sprintf("rdr pass on %s proto %s to (%s) port %d -> %s port %d # %s", bindTarget, p.Protocol, bindTarget, p.HostPort, targetNet.IP, p.JailPort, jailID)
 					svcPf = append(svcPf, rule)
-					pfLines = append(pfLines, rule)
+					rdrPfLines = append(rdrPfLines, rule)
 				}
 			}
 		}
-
-		cmd := rawSvc.Command
-		if cmd == "" {
-			cmd = "/bin/sh /etc/rc"
+		if ports == nil {
+			ports = []JailPortBinding{}
+		}
+		if svcPf == nil {
+			svcPf = []string{}
 		}
 
-		svc := TranspiledServiceSpec{
+		fullCmd := strings.TrimSpace(strings.TrimSpace(rawSvc.Entrypoint) + " " + strings.TrimSpace(rawSvc.Command))
+		if fullCmd == "" {
+			fullCmd = "/bin/sh /etc/rc"
+		}
+
+		var hc *HealthcheckSpec
+		if !rawSvc.HealthOff && rawSvc.Healthcheck != nil && strings.TrimSpace(rawSvc.Healthcheck.Cmd) != "" {
+			hc = rawSvc.Healthcheck
+		}
+
+		dependsOn := rawSvc.DependsOn
+		if dependsOn == nil {
+			dependsOn = []string{}
+		}
+
+		spec := TranspiledServiceSpec{
 			ServiceName:    slug,
 			JailName:       jailID,
-			Hostname:       slug + ".datacenter.internal",
+			Hostname:       hostname,
 			OriginImage:    origin,
 			BaseTemplate:   baseTpl,
 			Linuxulator:    linuxulator,
@@ -879,14 +1683,16 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 			RestartPolicy:  rawSvc.Restart,
 			User:           rawSvc.User,
 			Workdir:        rawSvc.Workdir,
-			Cmd:            cmd,
+			Cmd:            fullCmd,
 			Env:            rawSvc.Env,
 			PkgInstalls:    []string{},
 			RunCommands:    []string{},
 			CopyDirectives: []CopyDirective{},
+			StopSignal:     rawSvc.StopSignal,
+			Healthcheck:    hc,
 			CPULimitPct:    int(rawSvc.CPUs * 100),
 			MemLimitMB:     parseMemoryMB(rawSvc.Memory),
-			DependsOn:      rawSvc.DependsOn,
+			DependsOn:      dependsOn,
 			Networks:       attachments,
 			Volumes:        vols,
 			Ports:          ports,
@@ -894,29 +1700,99 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 			RcServiceName:  jailID + "_svc",
 			PfRules:        svcPf,
 		}
-		svc.RcScript = buildRcScript(svc)
-		svc.JailConf = buildJailConf(svc, zpool)
-		svc.FstabConf = buildFstabConf(svc, zpool)
-		res.Services = append(res.Services, svc)
+		drafts = append(drafts, composeServiceDraft{
+			rawKey:     sName,
+			spec:       spec,
+			netAliases: rawSvc.NetAliases,
+			extraHosts: rawSvc.ExtraHosts,
+		})
+	}
 
-		jailConfs = append(jailConfs, svc.JailConf)
-		rcScripts = append(rcScripts, svc.RcScript)
-		fstabs = append(fstabs, svc.FstabConf)
+	// Pass 2: compute peer /etc/hosts service discovery across shared VNET bridges & materialize configs
+	datasetSeen := map[string]bool{}
+	var datasets []ZfsDataset
+	var jailConfs, rcScripts, fstabs []string
 
-		if !datasetSeen[svc.ZfsDataset] {
-			datasetSeen[svc.ZfsDataset] = true
+	for i := range drafts {
+		draft := &drafts[i]
+		hostsLines := []string{
+			fmt.Sprintf("127.0.0.1 localhost %s %s", draft.spec.Hostname, draft.spec.ServiceName),
+		}
+		primaryEgress := selectPrimaryEgressNetwork(draft.spec.Networks)
+		if primaryEgress != nil {
+			hostsLines = append(hostsLines, fmt.Sprintf("%s host.docker.internal host.bsd.internal", primaryEgress.Gateway))
+		}
+
+		myBridges := map[string]bool{}
+		for _, n := range draft.spec.Networks {
+			myBridges[n.Bridge] = true
+		}
+
+		seenHostLine := map[string]bool{}
+		for j := range drafts {
+			peer := &drafts[j]
+			for _, peerNet := range peer.spec.Networks {
+				if !myBridges[peerNet.Bridge] {
+					continue
+				}
+				names := []string{}
+				names = appendUniqueString(names, peer.rawKey)
+				names = appendUniqueString(names, peer.spec.ServiceName)
+				names = appendUniqueString(names, peer.spec.Hostname)
+				for _, alias := range peer.netAliases[peerNet.NetworkName] {
+					names = appendUniqueString(names, alias)
+				}
+				line := fmt.Sprintf("%s %s", peerNet.IP, strings.Join(names, " "))
+				if !seenHostLine[line] {
+					seenHostLine[line] = true
+					hostsLines = append(hostsLines, line)
+				}
+			}
+		}
+
+		for _, eh := range draft.extraHosts {
+			sep := strings.Index(eh, ":")
+			if sep <= 0 {
+				continue
+			}
+			hName := strings.TrimSpace(eh[:sep])
+			ipVal := strings.TrimSpace(eh[sep+1:])
+			if ipVal == "host-gateway" {
+				if primaryEgress != nil {
+					ipVal = primaryEgress.Gateway
+				} else {
+					ipVal = "10.240.0.1"
+				}
+			}
+			if hName != "" && ipVal != "" {
+				hostsLines = appendUniqueString(hostsLines, fmt.Sprintf("%s %s", ipVal, hName))
+			}
+		}
+
+		draft.spec.HostsEntries = hostsLines
+		draft.spec.RcScript = buildRcScript(draft.spec)
+		draft.spec.JailConf = buildJailConf(draft.spec, zpool)
+		draft.spec.FstabConf = buildFstabConf(draft.spec, zpool)
+		res.Services = append(res.Services, draft.spec)
+
+		jailConfs = append(jailConfs, draft.spec.JailConf)
+		rcScripts = append(rcScripts, draft.spec.RcScript)
+		fstabs = append(fstabs, draft.spec.FstabConf)
+
+		if !datasetSeen[draft.spec.ZfsDataset] {
+			datasetSeen[draft.spec.ZfsDataset] = true
 			datasets = append(datasets, ZfsDataset{
-				Name:        svc.ZfsDataset,
-				Mountpoint:  "/" + svc.ZfsDataset,
+				Name:        draft.spec.ZfsDataset,
+				Mountpoint:  "/" + draft.spec.ZfsDataset,
 				UsedGB:      0.35,
 				QuotaGB:     20,
 				Compression: "lz4",
 				Recordsize:  "128k",
-				OwnerJail:   slug,
-				ReadOnly:    svc.ReadOnlyRoot,
+				OwnerJail:   draft.spec.ServiceName,
+				ReadOnly:    draft.spec.ReadOnlyRoot,
 			})
 		}
-		for _, v := range vols {
+		for _, v := range draft.spec.Volumes {
 			if v.Kind == "volume" && !datasetSeen[v.ZfsDataset] {
 				datasetSeen[v.ZfsDataset] = true
 				datasets = append(datasets, ZfsDataset{
@@ -926,11 +1802,31 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 					QuotaGB:     50,
 					Compression: "lz4",
 					Recordsize:  v.Recordsize,
-					OwnerJail:   slug,
+					OwnerJail:   draft.spec.ServiceName,
 				})
 			}
 		}
 	}
+
+	// Strict pfctl(8) section ordering: translation (nat + rdr) BEFORE filter (block/pass)
+	var natLines []string
+	var filterLines []string
+	for _, b := range bridges {
+		if b.InternalOnly {
+			filterLines = append(filterLines, fmt.Sprintf("block out quick on %s from %s to ! %s # Internal-only VNET isolation for %s", b.BridgeIface, b.Subnet, b.Subnet, b.Name))
+		} else {
+			natLines = append(natLines, fmt.Sprintf("nat on $ext_if from %s to any -> ($ext_if) # Outbound NAT for %s", b.Subnet, b.Name))
+		}
+	}
+	for i := 0; i < len(bridges); i++ {
+		for j := i + 1; j < len(bridges); j++ {
+			filterLines = append(filterLines, fmt.Sprintf("block in quick on %s from %s to %s # Cross-bridge isolation", bridges[i].BridgeIface, bridges[i].Subnet, bridges[j].Subnet))
+		}
+	}
+	pfLines := []string{"# PF Multi-Bridge VNET Isolation Rules"}
+	pfLines = append(pfLines, natLines...)
+	pfLines = append(pfLines, rdrPfLines...)
+	pfLines = append(pfLines, filterLines...)
 
 	zfsLines := []string{"#!/bin/sh", "set -eu"}
 	for _, d := range datasets {
@@ -946,5 +1842,6 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 	res.CombinedFstab = strings.Join(fstabs, "\n\n")
 	res.CombinedPfRules = strings.Join(pfLines, "\n")
 	res.ZfsProvisionScript = strings.Join(zfsLines, "\n")
+	res.NetworkBootstrapScript = buildNetworkBootstrapScript(bridges)
 	return res
 }

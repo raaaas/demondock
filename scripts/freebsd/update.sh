@@ -120,11 +120,12 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "panel" ]; then
   if [ -d "${SOURCE_DIR}/.git" ]; then
     run_cmd git -C "$SOURCE_DIR" pull --ff-only || log_warn "git pull skipped (local changes or offline)."
   fi
-  if [ -d "${SOURCE_DIR}/backend-go" ] && command -v go >/dev/null 2>&1; then
+  GO_BIN="$(detect_go_bin || true)"
+  if [ -d "${SOURCE_DIR}/backend-go" ] && [ -n "$GO_BIN" ]; then
     if [ "$DRY_RUN" = "1" ]; then
       printf "[DRY-RUN] build /usr/local/sbin/daemondeckd.new && atomic mv\n"
     else
-      (cd "${SOURCE_DIR}/backend-go" && go build -trimpath -ldflags="-s -w" -o /usr/local/sbin/daemondeckd.new .)
+      (cd "${SOURCE_DIR}/backend-go" && "$GO_BIN" build -trimpath -ldflags="-s -w" -o /usr/local/sbin/daemondeckd.new .)
       chmod 755 /usr/local/sbin/daemondeckd.new
       mv /usr/local/sbin/daemondeckd.new /usr/local/sbin/daemondeckd
     fi
