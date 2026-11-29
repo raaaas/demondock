@@ -11,6 +11,7 @@ import {
   readOpsScriptFile,
 } from './src/server/opsScripts.ts';
 import { PanelAuthManager, sanitizeFilename, sanitizeSingleLine } from './src/server/security.ts';
+import { searchDockerHubImages } from './src/server/orchestratorEngine.ts';
 
 function getClientKey(req: express.Request): string {
   const fwd = req.headers['x-forwarded-for'];
@@ -818,6 +819,161 @@ async function startServer() {
     res.json({ ok: true, state: store.getState() });
   });
 
+  // Let's Encrypt / ACME Multi-Engine SSL (Direct HTTP-01 & Behind-Cloud DNS-01)
+  app.put('/api/settings/ssl', (req, res) => {
+    const result = store.updateSslSettings(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/ssl/certificates', (req, res) => {
+    const result = store.issueSslCertificate(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.post('/api/settings/ssl/certificates/:id/renew', (req, res) => {
+    const result = store.renewSslCertificate(req.params.id);
+    if (!result.ok) {
+      res.status(404).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.patch('/api/settings/ssl/certificates/:id/auto-renew', (req, res) => {
+    const result = store.toggleSslAutoRenew(req.params.id);
+    if (!result.ok) {
+      res.status(404).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/ssl/certificates/:id', (req, res) => {
+    store.deleteSslCertificate(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.get('/api/settings/ssl/preview', (req, res) => {
+    const engine = typeof req.query.engine === 'string' ? req.query.engine : undefined;
+    const preview = store.getSslEnginePreview(engine);
+    res.json({ ok: true, ...preview });
+  });
+
+  // Direct Docker Hub Search & 1-Click Deploy to FreeBSD VNET Jail
+  app.get('/api/docker/search', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const result = await searchDockerHubImages(q, store.getState().settings.docker);
+    res.json({ ok: true, query: q, ...result });
+  });
+
+  app.post('/api/docker/deploy', (req, res) => {
+    const result = store.deployDockerImage(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  // Docker Token, Custom Registries & Pull Proxy Settings
+  app.put('/api/settings/docker', (req, res) => {
+    const result = store.updateDockerSettings(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/docker/registries', (req, res) => {
+    const result = store.addDockerRegistry(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.patch('/api/settings/docker/registries/:id/toggle', (req, res) => {
+    store.toggleDockerRegistry(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/docker/registries/:id', (req, res) => {
+    const result = store.deleteDockerRegistry(req.params.id);
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.get('/api/settings/docker/preview', (_req, res) => {
+    res.json({ ok: true, ...store.getDockerConfigPreview() });
+  });
+
+  // Minimal K8s Autoscaling, Resource Limits & Health Check Watchdog
+  app.put('/api/settings/autoscale', (req, res) => {
+    const result = store.updateOrchestrationGlobal(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/autoscale/policies', (req, res) => {
+    const result = store.saveOrchestrationPolicy(req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.status(201).json({ ...result, state: store.getState() });
+  });
+
+  app.patch('/api/settings/autoscale/policies/:id/toggle', (req, res) => {
+    store.toggleOrchestrationPolicy(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.delete('/api/settings/autoscale/policies/:id', (req, res) => {
+    store.deleteOrchestrationPolicy(req.params.id);
+    res.json({ ok: true, state: store.getState() });
+  });
+
+  app.post('/api/settings/autoscale/policies/:id/probe', (req, res) => {
+    const allowedScenarios = [
+      'healthy-200',
+      'http-500',
+      'http-503',
+      'timeout',
+      'overload-cpu',
+      'overload-ram',
+      'overload-hdd',
+    ] as const;
+    const scenario = allowedScenarios.includes(req.body?.scenario)
+      ? req.body.scenario
+      : 'http-500';
+    const result = store.runOrchestrationProbe(req.params.id, scenario);
+    if (!result.ok) {
+      res.status(404).json(result);
+      return;
+    }
+    res.json({ ...result, state: store.getState() });
+  });
+
+  app.get('/api/settings/autoscale/preview', (_req, res) => {
+    res.json({ ok: true, ...store.getWatchdogScriptPreview() });
+  });
+
   // ==================== AI FREEBSD SRE ASSISTANT ====================
   app.post('/api/ai/chat', async (req, res) => {
     const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
@@ -964,6 +1120,17 @@ async function startServer() {
       res.send(doc.content);
     } catch (err) {
       res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'AGENT.md not found' });
+    }
+  });
+
+  app.get('/api/ssl-guide', (_req, res) => {
+    try {
+      const doc = readOpsScriptFile(projectRootDir, 'docs/SSL_PROXY_GUIDE.md');
+      res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="SSL_PROXY_GUIDE.md"');
+      res.send(doc.content);
+    } catch (err) {
+      res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'SSL_PROXY_GUIDE.md not found' });
     }
   });
 

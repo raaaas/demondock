@@ -549,13 +549,92 @@ export function renderJailsTableSection(ui: ClientUIState): string {
       <div class="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 class="text-xl font-semibold tracking-tight text-[#dfe2ee]">Containers &amp; Jails</h1>
-          <p class="text-sm text-[#e5bdbe] mt-1">${filtered.length} of ${backend.jails.length} isolated VNET jails · Select rows for bulk lifecycle actions.</p>
+          <p class="text-sm text-[#e5bdbe] mt-1">${filtered.length} of ${backend.jails.length} isolated VNET jails · Search Docker Hub directly or select rows for bulk actions.</p>
         </div>
 
-        <button data-action="open-add-jail" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white text-xs font-medium inline-flex items-center gap-2 cursor-pointer">
-          ${icon('plus', 'w-3.5 h-3.5')} Add Jailed System
-        </button>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button data-action="open-autoscale-settings" class="px-3.5 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-xs text-[#89ceff] font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer">
+            ${icon('activity', 'w-3.5 h-3.5')} Autoscale &amp; Health
+          </button>
+          <button data-action="open-add-jail" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white text-xs font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer">
+            ${icon('plus', 'w-3.5 h-3.5')} Add Jailed System
+          </button>
+        </div>
       </div>
+
+      <!-- Direct Docker Hub / OCI Registry Search & 1-Click Jail Deploy -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-semibold text-[#dfe2ee] flex items-center gap-2">
+              ${icon('search', 'w-4 h-4 text-[#89ceff]')} Search Docker Hub &amp; Deploy Directly to FreeBSD Jail
+            </h2>
+            <p class="text-xs text-[#e5bdbe] mt-0.5">Query Docker Hub images directly, transpile into a VNET jail with CPU/RAM/HDD quotas, or customize before launch.</p>
+          </div>
+          <button type="button" data-action="open-docker-settings" class="px-3 py-1.5 rounded-md bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-xs text-[#e5bdbe] hover:text-[#dfe2ee] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+            ${icon('settings', 'w-3.5 h-3.5')} Docker Token &amp; Proxy Settings
+          </button>
+        </div>
+
+        <form data-form="docker-hub-search" class="flex flex-wrap items-center gap-2.5">
+          <div class="relative flex-1 min-w-[220px]">
+            <input
+              name="query"
+              value="${escapeHtml(ui.dockerSearchQuery)}"
+              placeholder="Search Docker Hub (e.g. redis, nginx, postgres, grafana, apache/spark)..."
+              class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3.5 py-2 text-xs font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]"
+            />
+          </div>
+          <button type="submit" ${ui.dockerSearchLoading ? 'disabled' : ''} class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+            ${icon('search', 'w-3.5 h-3.5')} ${ui.dockerSearchLoading ? 'Searching...' : 'Search Docker Hub'}
+          </button>
+          <div class="flex items-center gap-1.5 text-[11px] font-mono text-[#ac8889]">
+            <span>Quick:</span>
+            ${(['redis', 'nginx', 'postgres', 'grafana', 'caddy'] as const)
+              .map(
+                (kw) =>
+                  `<button type="button" data-action="docker-quick-query" data-query="${kw}" class="px-2 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] cursor-pointer">${kw}</button>`
+              )
+              .join('')}
+          </div>
+        </form>
+
+        ${
+          ui.dockerSearchResults.length > 0
+            ? `
+          <div class="space-y-2.5">
+            <div class="flex items-center justify-between text-[11px] font-mono text-[#ac8889]">
+              <span>${ui.dockerSearchResults.length} image result${ui.dockerSearchResults.length === 1 ? '' : 's'} · Source: <span class="${ui.dockerSearchSource === 'docker-hub-live' ? 'text-[#4edea3]' : 'text-[#89ceff]'}">${ui.dockerSearchSource === 'docker-hub-live' ? 'Docker Hub Live API' : 'Curated OCI Catalog'}</span></span>
+              <button type="button" data-action="docker-clear-search" class="text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer">Clear results</button>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+              ${ui.dockerSearchResults
+                .slice(0, 6)
+                .map(
+                  (img) => `
+                <div class="bg-[#0f131c] border border-[#5c3f40]/75 rounded-md p-3.5 flex flex-col justify-between gap-3">
+                  <div>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="font-mono text-xs font-semibold text-[#dfe2ee] truncate">${escapeHtml(img.name)}<span class="text-[#ac8889]">:${escapeHtml(img.defaultTag)}</span></span>
+                      <span class="font-mono text-[11px] text-[#fbbf24] tabular-nums shrink-0">${img.isOfficial ? 'Official · ' : ''}★ ${img.starCount.toLocaleString()}</span>
+                    </div>
+                    <p class="text-[11px] text-[#e5bdbe] mt-1 line-clamp-2 leading-relaxed">${escapeHtml(img.description)}</p>
+                  </div>
+                  <div class="flex items-center justify-between gap-2 pt-2 border-t border-[#5c3f40]/40 text-[11px]">
+                    <span class="font-mono text-[#ac8889]">Port ${img.defaultPort}</span>
+                    <div class="flex items-center gap-2">
+                      <button type="button" data-action="docker-load-modal" data-image="${escapeHtml(img.name)}" data-tag="${escapeHtml(img.defaultTag)}" data-port="${img.defaultPort}" class="px-2.5 py-1 rounded bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#dfe2ee] whitespace-nowrap shrink-0 cursor-pointer">Configure</button>
+                      <button type="button" data-action="docker-quick-deploy" data-image="${escapeHtml(img.name)}" data-tag="${escapeHtml(img.defaultTag)}" data-port="${img.defaultPort}" class="px-2.5 py-1 rounded bg-[#e11d48] hover:bg-[#be0037] text-white font-medium whitespace-nowrap shrink-0 cursor-pointer">Deploy Jail</button>
+                    </div>
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>`
+            : ''
+        }
+      </section>
 
       <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
         <!-- Filter & Bulk Action Toolbar -->
@@ -596,7 +675,7 @@ export function renderJailsTableSection(ui: ClientUIState): string {
                 <th class="px-3 py-3.5">State</th>
                 <th class="px-3 py-3.5">VNET &amp; Bind</th>
                 <th class="px-3 py-3.5">Isolation</th>
-                <th class="px-3 py-3.5">CPU / RAM</th>
+                <th class="px-3 py-3.5">CPU / RAM / HDD</th>
                 <th class="px-5 py-3.5 text-right">Actions</th>
               </tr>
             </thead>
@@ -624,11 +703,16 @@ export function renderJailsTableSection(ui: ClientUIState): string {
                             <td class="px-3 py-3.5 min-w-[180px]">
                               <button data-action="inspect-jail" data-jid="${j.jid}" data-tab="overview" class="text-[13px] font-medium text-[#dfe2ee] hover:text-[#89ceff] text-left cursor-pointer block leading-snug">${escapeHtml(j.name)}</button>
                               <div class="font-mono text-xs text-[#ac8889] truncate max-w-[220px] mt-0.5">
-                                ${escapeHtml(j.originImage)}${j.stackName ? ` · ${escapeHtml(j.stackName)}` : ''}
+                                ${escapeHtml(j.originImage)}${j.stackName ? ` · ${escapeHtml(j.stackName)}` : ''}${j.replicaOf ? ` · <span class="text-[#89ceff]">replica of ${escapeHtml(j.replicaOf)}</span>` : ''}
                               </div>
                             </td>
-                            <td class="px-3 py-3.5 whitespace-nowrap text-xs font-medium ${stateColor}">
-                              ${escapeHtml(j.state)}
+                            <td class="px-3 py-3.5 whitespace-nowrap text-xs font-medium">
+                              <div class="${stateColor}">${escapeHtml(j.state)}</div>
+                              ${
+                                j.healthStatus && j.healthStatus !== 'Unknown'
+                                  ? `<div class="font-mono text-[11px] mt-0.5 ${j.healthStatus === 'Healthy' ? 'text-[#4edea3]' : j.healthStatus === 'Degraded' ? 'text-[#fbbf24]' : 'text-[#ffb3b6]'}">${escapeHtml(j.healthStatus)}</div>`
+                                  : ''
+                              }
                             </td>
                             <td class="px-3 py-3.5 font-mono text-xs whitespace-nowrap">
                               <div class="text-[#89ceff] tabular-nums">${escapeHtml(bind.primary)}</div>
@@ -644,12 +728,13 @@ export function renderJailsTableSection(ui: ClientUIState): string {
                             </td>
                             <td class="px-3 py-3.5 font-mono text-xs tabular-nums whitespace-nowrap">
                               <div class="text-[#dfe2ee]">${j.cpuPct.toFixed(1)}% <span class="text-[#ac8889]">/ ${j.cpuLimitPct}%</span></div>
-                              <div class="text-[#ac8889] mt-0.5">${formatMem(j.memUsedMb)} / ${formatMem(j.memLimitMb)}</div>
+                              <div class="text-[#ac8889] mt-0.5">${formatMem(j.memUsedMb)} / ${formatMem(j.memLimitMb)} · ${(j.hddUsedGb ?? 1.2).toFixed(1)}/${j.hddLimitGb ?? 25}G</div>
                             </td>
                             <td class="px-5 py-3.5 text-right whitespace-nowrap">
                               <div class="inline-flex items-center gap-1.5">
                                 <button data-action="open-terminal" data-jid="${j.jid}" class="p-1.5 rounded hover:bg-[#262a33] text-[#89ceff] cursor-pointer" title="jexec Shell" aria-label="Shell ${escapeHtml(j.name)}">${icon('terminal', 'w-3.5 h-3.5')}</button>
                                 <button data-action="inspect-jail" data-jid="${j.jid}" data-tab="logs" class="p-1.5 rounded hover:bg-[#262a33] text-[#4edea3] cursor-pointer" title="Logs" aria-label="Logs ${escapeHtml(j.name)}">${icon('filetext', 'w-3.5 h-3.5')}</button>
+                                <button data-action="open-autoscale-settings" class="p-1.5 rounded hover:bg-[#262a33] text-[#fbbf24] cursor-pointer" title="Autoscale &amp; Health Policy" aria-label="Autoscale ${escapeHtml(j.name)}">${icon('activity', 'w-3.5 h-3.5')}</button>
                                 <button data-action="jail-snapshot" data-jid="${j.jid}" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" title="ZFS Snapshot" aria-label="Snapshot ${escapeHtml(j.name)}">${icon('camera', 'w-3.5 h-3.5')}</button>
                                 <button data-action="inspect-jail" data-jid="${j.jid}" data-tab="rcd" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" title="Inspect rc.d &amp; jail.conf" aria-label="Inspect ${escapeHtml(j.name)}">${icon('eye', 'w-3.5 h-3.5')}</button>
                                 <button data-action="jail-duplicate" data-jid="${j.jid}" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" title="Clone Jail" aria-label="Clone ${escapeHtml(j.name)}">${icon('clone', 'w-3.5 h-3.5')}</button>

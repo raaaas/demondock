@@ -1,5 +1,12 @@
 import '../index.css';
-import type { AiWorkspaceArea, NavSection, SettingsTabId, TranspilerMode } from '../types/freebsd';
+import type {
+  AiWorkspaceArea,
+  NavSection,
+  ReverseProxyEngine,
+  SettingsTabId,
+  SslChallengeMode,
+  TranspilerMode,
+} from '../types/freebsd';
 import { api, setAuthToken, setOnUnauthorized } from './api';
 import { downloadTextFile, escapeHtml, icon } from './dom';
 import { renderOverlays } from './modals';
@@ -85,6 +92,21 @@ const ui: ClientUIState = {
 
   settingsTab: 'general',
   serviceCategoryFilter: 'all',
+  sslPreviewEngine: 'nginx',
+  sslPreviewMode: 'engine-config',
+  sslPreviewConfig: '',
+  sslPreviewScript: '',
+  sslPreviewLoading: false,
+  sslFormChallengeMode: 'behind-cloud-dns01',
+
+  dockerSearchQuery: '',
+  dockerSearchResults: [],
+  dockerSearchSource: '',
+  dockerSearchLoading: false,
+  selectedDockerImage: null,
+  dockerConfigPreviewText: '',
+  watchdogPreviewText: '',
+  autoscaleFormTargetType: 'jail',
 
   inspectorJid: null,
   inspectorTab: 'overview',
@@ -896,8 +918,106 @@ appRoot.addEventListener('click', async (e) => {
         renderOverlaysOnly();
         break;
       case 'add-jail-mode':
-        ui.addJailMode = btn.dataset.mode === 'custom' ? 'custom' : 'oci';
+        ui.addJailMode =
+          btn.dataset.mode === 'custom'
+            ? 'custom'
+            : btn.dataset.mode === 'docker-hub'
+              ? 'docker-hub'
+              : 'oci';
         renderOverlaysOnly();
+        break;
+
+      case 'modal-docker-search': {
+        const input = document.getElementById('dd-modal-docker-query') as HTMLInputElement | null;
+        const q = (input?.value || ui.dockerSearchQuery || '').trim();
+        await runDockerHubSearch(q, true);
+        break;
+      }
+
+      case 'modal-select-docker-image': {
+        const name = btn.dataset.image || '';
+        const tag = btn.dataset.tag || 'latest';
+        const port = Number(btn.dataset.port) || 8080;
+        const existing = ui.dockerSearchResults.find((r) => r.name === name);
+        ui.selectedDockerImage = existing || {
+          name,
+          description: '',
+          starCount: 0,
+          isOfficial: false,
+          defaultTag: tag,
+          defaultPort: port,
+          registry: 'docker.io',
+        };
+        renderOverlaysOnly();
+        break;
+      }
+
+      case 'docker-quick-query': {
+        const q = btn.dataset.query || '';
+        await runDockerHubSearch(q, false);
+        break;
+      }
+
+      case 'docker-clear-search':
+        ui.dockerSearchResults = [];
+        ui.dockerSearchSource = '';
+        renderMainOnly();
+        break;
+
+      case 'docker-load-modal': {
+        const name = btn.dataset.image || '';
+        const tag = btn.dataset.tag || 'latest';
+        const port = Number(btn.dataset.port) || 8080;
+        const existing = ui.dockerSearchResults.find((r) => r.name === name);
+        ui.selectedDockerImage = existing || {
+          name,
+          description: '',
+          starCount: 0,
+          isOfficial: false,
+          defaultTag: tag,
+          defaultPort: port,
+          registry: 'docker.io',
+        };
+        ui.addJailMode = 'docker-hub';
+        ui.addJailModalOpen = true;
+        renderOverlaysOnly();
+        break;
+      }
+
+      case 'docker-quick-deploy': {
+        const image = btn.dataset.image || '';
+        const tag = btn.dataset.tag || 'latest';
+        const port = Number(btn.dataset.port) || 8080;
+        if (!image) break;
+        const res = await api.deployDockerImage({
+          image,
+          tag,
+          port,
+          hostPort: port,
+          bindMode: 'local',
+        });
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast(`Deployed ${image}:${tag} as an isolated FreeBSD VNET jail.`);
+        break;
+      }
+
+      case 'open-docker-settings':
+        ui.domainModalOpen = false;
+        ui.addJailModalOpen = false;
+        ui.activeNav = 'settings';
+        ui.settingsTab = 'docker';
+        renderFull();
+        void loadDockerConfigPreview();
+        break;
+
+      case 'open-autoscale-settings':
+        ui.domainModalOpen = false;
+        ui.addJailModalOpen = false;
+        ui.activeNav = 'settings';
+        ui.settingsTab = 'autoscale';
+        renderFull();
+        void loadWatchdogPreview();
         break;
 
       // PF Modal
@@ -1373,6 +1493,82 @@ appRoot.addEventListener('click', async (e) => {
       case 'settings-tab':
         ui.settingsTab = (btn.dataset.tab as SettingsTabId) || 'general';
         renderMainOnly();
+        if (ui.settingsTab === 'ssl') {
+          void loadSslPreview(ui.sslPreviewEngine || ui.backend?.settings.activeProxyEngine || 'nginx');
+        } else if (ui.settingsTab === 'docker') {
+          void loadDockerConfigPreview();
+        } else if (ui.settingsTab === 'autoscale') {
+          void loadWatchdogPreview();
+        }
+        break;
+
+      case 'settings-toggle-docker-registry': {
+        const res = await api.toggleDockerRegistry(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadDockerConfigPreview();
+        renderFull();
+        showToast('Updated container registry status.');
+        break;
+      }
+
+      case 'settings-delete-docker-registry': {
+        const res = await api.deleteDockerRegistry(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadDockerConfigPreview();
+        renderFull();
+        showToast('Removed container registry.');
+        break;
+      }
+
+      case 'copy-docker-config':
+        if (ui.dockerConfigPreviewText) {
+          await navigator.clipboard?.writeText(ui.dockerConfigPreviewText).catch(() => {});
+          showToast('Copied docker-registry.conf to clipboard.');
+        }
+        break;
+
+      case 'settings-toggle-policy': {
+        const res = await api.toggleAutoscalePolicy(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadWatchdogPreview();
+        renderFull();
+        showToast('Updated autoscale / health policy state.');
+        break;
+      }
+
+      case 'settings-delete-policy': {
+        const res = await api.deleteAutoscalePolicy(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadWatchdogPreview();
+        renderFull();
+        showToast('Deleted autoscale / health policy.');
+        break;
+      }
+
+      case 'settings-probe-policy': {
+        const id = btn.dataset.id || '';
+        const scenario = (btn.dataset.scenario || 'http-500') as
+          | 'healthy-200'
+          | 'http-500'
+          | 'http-503'
+          | 'timeout'
+          | 'overload-cpu'
+          | 'overload-ram'
+          | 'overload-hdd';
+        const res = await api.probeAutoscalePolicy(id, scenario);
+        if (res.state) ui.backend = res.state;
+        await loadWatchdogPreview();
+        renderFull();
+        const ev = res.event as { actionTaken?: string } | undefined;
+        showToast(ev?.actionTaken || `Executed ${scenario} probe.`);
+        break;
+      }
+
+      case 'copy-watchdog-script':
+        if (ui.watchdogPreviewText) {
+          await navigator.clipboard?.writeText(ui.watchdogPreviewText).catch(() => {});
+          showToast('Copied autoscale-watchdog.sh to clipboard.');
+        }
         break;
 
       case 'settings-select-proxy': {
@@ -1380,8 +1576,67 @@ appRoot.addEventListener('click', async (e) => {
         if (!engine) break;
         const res = await api.setProxyEngine(engine);
         if (res.state) ui.backend = res.state;
+        ui.sslPreviewEngine = engine as ReverseProxyEngine;
         renderFull();
         showToast(`Switched primary reverse proxy to ${engine}.`);
+        break;
+      }
+
+      case 'settings-ssl-preview-engine': {
+        const engine = (btn.dataset.engine as ReverseProxyEngine) || 'nginx';
+        ui.sslPreviewEngine = engine;
+        ui.sslPreviewMode = 'engine-config';
+        await loadSslPreview(engine);
+        break;
+      }
+
+      case 'settings-ssl-preview-mode': {
+        ui.sslPreviewMode = btn.dataset.mode === 'acme-script' ? 'acme-script' : 'engine-config';
+        if (!ui.sslPreviewScript) {
+          await loadSslPreview(ui.sslPreviewEngine);
+        } else {
+          renderMainOnly();
+        }
+        break;
+      }
+
+      case 'settings-ssl-renew': {
+        const res = await api.renewSslCertificate(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadSslPreview(ui.sslPreviewEngine);
+        renderFull();
+        showToast("Renewed Let's Encrypt certificate and updated deploy hook.");
+        break;
+      }
+
+      case 'settings-ssl-toggle-autorenew': {
+        const res = await api.toggleSslAutoRenew(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        renderFull();
+        showToast('Updated certificate auto-renew schedule.');
+        break;
+      }
+
+      case 'settings-ssl-delete': {
+        const res = await api.deleteSslCertificate(btn.dataset.id || '');
+        if (res.state) ui.backend = res.state;
+        await loadSslPreview(ui.sslPreviewEngine);
+        renderFull();
+        showToast('Removed certificate record and regenerated FreeBSD SSL artifacts.');
+        break;
+      }
+
+      case 'open-ssl-guide': {
+        ui.activeNav = 'scripts';
+        renderFull();
+        await ensureOpsFilesLoaded('docs/SSL_PROXY_GUIDE.md');
+        break;
+      }
+
+      case 'download-ssl-guide': {
+        const dl = await api.downloadProtected('/api/ssl-guide', 'SSL_PROXY_GUIDE.md');
+        downloadTextFile(dl.filename, dl.content);
+        showToast('Downloaded SSL_PROXY_GUIDE.md.');
         break;
       }
 
@@ -1524,6 +1779,15 @@ appRoot.addEventListener('change', async (e) => {
     return;
   }
 
+  if (el.dataset.select === 'ssl-challenge-mode') {
+    const val = el.value as SslChallengeMode;
+    if (val === 'direct-http01' || val === 'direct-tls-alpn01' || val === 'behind-cloud-dns01') {
+      ui.sslFormChallengeMode = val;
+      renderMainOnly();
+    }
+    return;
+  }
+
   if (el.dataset.select === 'preset') {
     const preset = ui.presets.find((p) => p.id === el.value);
     if (preset) {
@@ -1534,6 +1798,12 @@ appRoot.addEventListener('change', async (e) => {
       renderMainOnly();
       await runServerTranspile();
     }
+    return;
+  }
+
+  if (el.dataset.select === 'autoscale-target-type' && el instanceof HTMLSelectElement) {
+    ui.autoscaleFormTargetType = el.value === 'domain' ? 'domain' : 'jail';
+    renderMainOnly();
     return;
   }
 
@@ -1742,7 +2012,24 @@ appRoot.addEventListener('submit', async (e) => {
         const portAuthUser = String(fd.get('portAuthUser') || 'ops');
         const portAuthPassword = String(fd.get('portAuthPassword') || '');
 
-        if (deployMode === 'oci') {
+        if (deployMode === 'docker-hub') {
+          const res = await api.deployDockerImage({
+            image: String(fd.get('dockerImage') || ''),
+            tag: String(fd.get('dockerTag') || 'latest'),
+            name: String(fd.get('name') || '').trim() || undefined,
+            port: Number(fd.get('dockerPort') || 80),
+            hostPort: Number(fd.get('hostPort') || 8080),
+            cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
+            memLimitMb: Number(fd.get('memLimitMb') || 1024),
+            hddLimitGb: Number(fd.get('hddLimitGb') || 20),
+            bindMode,
+            bindAddress,
+            portAuthEnabled,
+            portAuthUser,
+            portAuthPassword,
+          });
+          if (res.state) ui.backend = res.state;
+        } else if (deployMode === 'oci') {
           const source = String(fd.get('ociSource') || '');
           const mode = detectClientOciMode(source);
           const stackName = String(fd.get('name') || '').trim() || undefined;
@@ -1766,6 +2053,7 @@ appRoot.addEventListener('submit', async (e) => {
             ports: String(fd.get('ports') || ''),
             cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
             memLimitMb: Number(fd.get('memLimitMb') || 2048),
+            hddLimitGb: Number(fd.get('hddLimitGb') || 25),
             readOnlyRoot: fd.get('readOnlyRoot') === 'on',
             bindMode,
             bindAddress,
@@ -1778,6 +2066,12 @@ appRoot.addEventListener('submit', async (e) => {
         ui.addJailModalOpen = false;
         renderFull();
         showToast('Provisioned jailed system and updated FreeBSD disk artifacts.');
+        break;
+      }
+
+      case 'docker-hub-search': {
+        const q = String(fd.get('query') || '').trim();
+        await runDockerHubSearch(q, false);
         break;
       }
 
@@ -2119,11 +2413,191 @@ appRoot.addEventListener('submit', async (e) => {
         showToast('Added remote backup upload target.');
         break;
       }
+
+      case 'settings-ssl-global': {
+        const res = await api.updateSslSettings({
+          acmeEmail: String(fd.get('acmeEmail') || ''),
+          caProvider: String(fd.get('caProvider') || 'letsencrypt-prod'),
+          keyType: String(fd.get('keyType') || 'ec-256'),
+          renewBeforeDays: Number(fd.get('renewBeforeDays') || 30),
+          realIpHeader: String(fd.get('realIpHeader') || 'CF-Connecting-IP'),
+          defaultDnsProvider: String(fd.get('defaultDnsProvider') || 'cloudflare'),
+          defaultDnsEnvVar: String(fd.get('defaultDnsEnvVar') || 'CF_API_TOKEN'),
+          trustedProxyCidrs: String(fd.get('trustedProxyCidrs') || ''),
+          behindCloudDefault: fd.get('behindCloudDefault') === 'on',
+          trustCloudflareIps: fd.get('trustCloudflareIps') === 'on',
+          proxyProtocolV2: fd.get('proxyProtocolV2') === 'on',
+          autoRenewEnabled: fd.get('autoRenewEnabled') === 'on',
+        });
+        if (res.state) ui.backend = res.state;
+        await loadSslPreview(ui.sslPreviewEngine);
+        renderFull();
+        showToast("Saved global Let's Encrypt & Behind-Cloud settings.");
+        break;
+      }
+
+      case 'settings-ssl-issue': {
+        const res = await api.issueSslCertificate({
+          primaryDomain: String(fd.get('primaryDomain') || ''),
+          sans: String(fd.get('sans') || ''),
+          challengeMode: String(fd.get('challengeMode') || 'behind-cloud-dns01'),
+          proxyEngine: String(fd.get('proxyEngine') || 'active'),
+          dnsProvider: String(fd.get('dnsProvider') || '') || undefined,
+          dnsApiEnvVar: String(fd.get('dnsApiEnvVar') || '') || undefined,
+          forceHttps: fd.get('forceHttps') === 'on',
+          hstsEnabled: fd.get('hstsEnabled') === 'on',
+          http2Enabled: fd.get('http2Enabled') === 'on',
+          autoRenew: fd.get('autoRenew') === 'on',
+        });
+        if (res.state) ui.backend = res.state;
+        await loadSslPreview(ui.sslPreviewEngine);
+        renderFull();
+        showToast("Issued Let's Encrypt certificate and updated engine TLS config.");
+        break;
+      }
+
+      case 'settings-update-docker': {
+        const res = await api.updateDockerSettings({
+          dockerHubUsername: String(fd.get('dockerHubUsername') || ''),
+          dockerHubTokenEnvVar: String(fd.get('dockerHubTokenEnvVar') || 'DOCKER_HUB_TOKEN'),
+          registryMirrorUrl: String(fd.get('registryMirrorUrl') || ''),
+          httpProxy: String(fd.get('httpProxy') || ''),
+          httpsProxy: String(fd.get('httpsProxy') || ''),
+          noProxy: String(fd.get('noProxy') || ''),
+          maxConcurrentPulls: Number(fd.get('maxConcurrentPulls') || 3),
+          pullTimeoutSec: Number(fd.get('pullTimeoutSec') || 120),
+        });
+        if (res.state) ui.backend = res.state;
+        await loadDockerConfigPreview();
+        renderFull();
+        showToast('Saved Docker registry token env & pull proxy settings.');
+        break;
+      }
+
+      case 'settings-add-docker-registry': {
+        const res = await api.addDockerRegistry({
+          name: String(fd.get('name') || ''),
+          url: String(fd.get('url') || ''),
+          username: String(fd.get('username') || ''),
+          tokenEnvVar: String(fd.get('tokenEnvVar') || 'PRIVATE_REGISTRY_TOKEN'),
+          isDefault: fd.get('isDefault') === 'on',
+          insecureSkipTls: fd.get('insecureSkipTls') === 'on',
+        });
+        if (res.state) ui.backend = res.state;
+        await loadDockerConfigPreview();
+        renderFull();
+        showToast('Added custom OCI registry and updated docker-registry.conf.');
+        break;
+      }
+
+      case 'settings-update-autoscale-global': {
+        const res = await api.updateAutoscaleGlobal({
+          watchdogEnabled: fd.get('watchdogEnabled') === 'on',
+          defaultCheckIntervalSec: Number(fd.get('defaultCheckIntervalSec') || 15),
+          maxHostReplicasTotal: Number(fd.get('maxHostReplicasTotal') || 16),
+          loadBalanceStrategy: String(fd.get('loadBalanceStrategy') || 'least-conn'),
+        });
+        if (res.state) ui.backend = res.state;
+        await loadWatchdogPreview();
+        renderFull();
+        showToast('Updated minimal K8s watchdog controller settings.');
+        break;
+      }
+
+      case 'settings-save-autoscale-policy': {
+        const res = await api.saveAutoscalePolicy({
+          name: String(fd.get('name') || ''),
+          targetType: String(fd.get('targetType') || 'jail'),
+          targetId: String(fd.get('targetId') || ''),
+          cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
+          cpuTriggerPct: Number(fd.get('cpuTriggerPct') || 80),
+          ramLimitMb: Number(fd.get('ramLimitMb') || 2048),
+          ramTriggerPct: Number(fd.get('ramTriggerPct') || 85),
+          hddLimitGb: Number(fd.get('hddLimitGb') || 25),
+          hddTriggerPct: Number(fd.get('hddTriggerPct') || 90),
+          onLimitReached: String(fd.get('onLimitReached') || 'spawn-replica'),
+          minReplicas: Number(fd.get('minReplicas') || 1),
+          maxReplicas: Number(fd.get('maxReplicas') || 4),
+          cooldownSec: Number(fd.get('cooldownSec') || 60),
+          healthCheckEnabled: fd.get('healthCheckEnabled') === 'on',
+          healthProtocol: String(fd.get('healthProtocol') || 'http'),
+          healthPath: String(fd.get('healthPath') || '/healthz'),
+          healthPort: Number(fd.get('healthPort') || 8080),
+          failureThreshold: Number(fd.get('failureThreshold') || 2),
+          triggerMode: String(fd.get('triggerMode') || '5xx'),
+          unhealthyStatusCodes: String(fd.get('unhealthyStatusCodes') || '500,502,503,504'),
+          onUnhealthy: String(fd.get('onUnhealthy') || 'spawn-replica'),
+        });
+        if (res.state) ui.backend = res.state;
+        await loadWatchdogPreview();
+        renderFull();
+        showToast('Armed autoscale, resource limit & health check policy.');
+        break;
+      }
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Operation failed', 'err');
   }
 });
+
+async function runDockerHubSearch(query: string, inModal: boolean): Promise<void> {
+  ui.dockerSearchQuery = query;
+  ui.dockerSearchLoading = true;
+  if (inModal) renderOverlaysOnly();
+  else renderMainOnly();
+  try {
+    const res = await api.searchDockerHub(query);
+    ui.dockerSearchResults = res.results || [];
+    ui.dockerSearchSource = res.source;
+    if (inModal && ui.dockerSearchResults.length > 0 && !ui.selectedDockerImage) {
+      ui.selectedDockerImage = ui.dockerSearchResults[0];
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Docker Hub search failed', 'err');
+  } finally {
+    ui.dockerSearchLoading = false;
+    if (inModal) renderOverlaysOnly();
+    else renderMainOnly();
+  }
+}
+
+async function loadDockerConfigPreview(): Promise<void> {
+  try {
+    const res = await api.getDockerConfigPreview();
+    ui.dockerConfigPreviewText = res.config;
+  } catch (err) {
+    ui.dockerConfigPreviewText = `# Preview error: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  if (ui.activeNav === 'settings' && ui.settingsTab === 'docker') renderMainOnly();
+}
+
+async function loadWatchdogPreview(): Promise<void> {
+  try {
+    const res = await api.getWatchdogPreview();
+    ui.watchdogPreviewText = res.script;
+  } catch (err) {
+    ui.watchdogPreviewText = `# Preview error: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  if (ui.activeNav === 'settings' && ui.settingsTab === 'autoscale') renderMainOnly();
+}
+
+async function loadSslPreview(engine?: ReverseProxyEngine): Promise<void> {
+  const target = engine || ui.backend?.settings.activeProxyEngine || 'nginx';
+  ui.sslPreviewEngine = target;
+  ui.sslPreviewLoading = true;
+  if (ui.activeNav === 'settings' && ui.settingsTab === 'ssl') renderMainOnly();
+  try {
+    const res = await api.getSslPreview(target);
+    ui.sslPreviewConfig = res.config;
+    ui.sslPreviewScript = res.acmeScript;
+  } catch (err) {
+    ui.sslPreviewConfig = `# Preview error: ${err instanceof Error ? err.message : String(err)}`;
+    ui.sslPreviewScript = ui.sslPreviewConfig;
+  } finally {
+    ui.sslPreviewLoading = false;
+    if (ui.activeNav === 'settings' && ui.settingsTab === 'ssl') renderMainOnly();
+  }
+}
 
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {

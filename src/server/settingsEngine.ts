@@ -11,8 +11,19 @@ import type {
   PkgRepoEntry,
   ReverseProxyEngine,
   ScopedUserAccount,
+  SslCaProvider,
+  SslCertificateRecord,
+  SslChallengeMode,
+  SslDnsProvider,
+  SslKeyType,
+  SslPlatformSettings,
+  SslRealIpHeader,
 } from '../types/freebsd';
 import { sanitizeSingleLine, shellSingleQuote } from './security';
+import {
+  createDefaultDockerSettings,
+  createDefaultOrchestrationSettings,
+} from './orchestratorEngine';
 
 // ==================== VALIDATORS ====================
 
@@ -37,6 +48,154 @@ export function isValidSha256(hash: string): boolean {
 
 export function isValidRepoName(name: string): boolean {
   return /^[a-zA-Z][a-zA-Z0-9._-]{1,48}$/.test(name.trim());
+}
+
+export const VALID_PROXY_ENGINES: ReverseProxyEngine[] = [
+  'nginx',
+  'caddy',
+  'apache24',
+  'haproxy',
+  'traefik',
+  'varnish7',
+  'h2o',
+];
+
+export interface SslDnsProviderMeta {
+  id: SslDnsProvider;
+  label: string;
+  acmeShFlag: string;
+  caddyModule: string;
+  traefikProvider: string;
+  defaultEnvVar: string;
+  notes: string;
+}
+
+export const SSL_DNS_PROVIDERS: SslDnsProviderMeta[] = [
+  {
+    id: 'cloudflare',
+    label: 'Cloudflare (Proxy / Tunnel / DNS)',
+    acmeShFlag: 'dns_cf',
+    caddyModule: 'cloudflare',
+    traefikProvider: 'cloudflare',
+    defaultEnvVar: 'CF_API_TOKEN',
+    notes: 'Ideal for hosts behind Cloudflare Orange Cloud or Cloudflare Tunnel; supports wildcard certs.',
+  },
+  {
+    id: 'route53',
+    label: 'AWS Route53',
+    acmeShFlag: 'dns_aws',
+    caddyModule: 'route53',
+    traefikProvider: 'route53',
+    defaultEnvVar: 'AWS_ACCESS_KEY_ID',
+    notes: 'Uses AWS IAM scoped Route53 credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY).',
+  },
+  {
+    id: 'digitalocean',
+    label: 'DigitalOcean DNS',
+    acmeShFlag: 'dns_dgon',
+    caddyModule: 'digitalocean',
+    traefikProvider: 'digitalocean',
+    defaultEnvVar: 'DO_API_KEY',
+    notes: 'Automates TXT challenges via DigitalOcean API token.',
+  },
+  {
+    id: 'hetzner',
+    label: 'Hetzner DNS',
+    acmeShFlag: 'dns_hetzner',
+    caddyModule: 'hetzner',
+    traefikProvider: 'hetzner',
+    defaultEnvVar: 'HETZNER_DNS_TOKEN',
+    notes: 'Automates TXT challenges via Hetzner DNS API.',
+  },
+  {
+    id: 'gandi',
+    label: 'Gandi LiveDNS',
+    acmeShFlag: 'dns_gandi_livedns',
+    caddyModule: 'gandi',
+    traefikProvider: 'gandiv5',
+    defaultEnvVar: 'GANDI_LIVEDNS_KEY',
+    notes: 'Uses Gandi LiveDNS personal access token.',
+  },
+  {
+    id: 'porkbun',
+    label: 'Porkbun DNS',
+    acmeShFlag: 'dns_porkbun',
+    caddyModule: 'porkbun',
+    traefikProvider: 'porkbun',
+    defaultEnvVar: 'PORKBUN_API_KEY',
+    notes: 'Requires PORKBUN_API_KEY and PORKBUN_SECRET_API_KEY on server.',
+  },
+  {
+    id: 'duckdns',
+    label: 'DuckDNS',
+    acmeShFlag: 'dns_duckdns',
+    caddyModule: 'duckdns',
+    traefikProvider: 'duckdns',
+    defaultEnvVar: 'DUCKDNS_TOKEN',
+    notes: 'Zero-cost dynamic DNS + wildcard certs for home lab / behind-NAT FreeBSD nodes.',
+  },
+  {
+    id: 'custom-acme-dns',
+    label: 'Custom acme.sh DNS Hook (dns_myapi)',
+    acmeShFlag: 'dns_myapi',
+    caddyModule: 'acmedns',
+    traefikProvider: 'acme-dns',
+    defaultEnvVar: 'ACME_DNS_API_TOKEN',
+    notes: 'Use any of acme.sh 150+ DNS hooks or self-hosted acme-dns.',
+  },
+];
+
+export function isValidCertDomain(raw: string): boolean {
+  const d = (raw || '').trim().toLowerCase();
+  if (!d || d.length > 253 || /[\s;'"`$\r\n\\/]/.test(d)) return false;
+  const isWildcard = d.startsWith('*.');
+  const bare = isWildcard ? d.slice(2) : d;
+  if (bare.includes('*') || bare.includes('..')) return false;
+  const labels = bare.split('.');
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,24}$/.test(tld)) return false;
+  return labels.every((lbl) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(lbl));
+}
+
+export function certDomainSlug(domain: string): string {
+  const clean = (domain || '').trim().toLowerCase();
+  const prefixed = clean.startsWith('*.') ? `wildcard-${clean.slice(2)}` : clean;
+  return prefixed.replace(/[^a-z0-9.-]/g, '_');
+}
+
+export function isValidCidrList(raw: string): boolean {
+  const s = (raw || '').trim();
+  if (!s) return true;
+  if (/[\r\n;'"`$|&<>\\]/.test(s)) return false;
+  const parts = s.split(/[,\s]+/).filter(Boolean);
+  if (parts.length > 40) return false;
+  return parts.every(
+    (p) =>
+      /^(?:\d{1,3}\.){3}\d{1,3}(?:\/(?:[0-9]|[12]\d|3[0-2]))?$/.test(p) ||
+      /^[0-9a-fA-F:]+(?:\/(?:\d{1,2}|1[01]\d|12[0-8]))?$/.test(p)
+  );
+}
+
+export function getEngineDeployHook(engine: ReverseProxyEngine, slug: string): string {
+  const safeSlug = certDomainSlug(slug);
+  const certDir = `/usr/local/etc/ssl/acme/${safeSlug}`;
+  switch (engine) {
+    case 'nginx':
+      return 'service nginx configtest && service nginx reload';
+    case 'caddy':
+      return 'service caddy reload';
+    case 'apache24':
+      return 'service apache24 configtest && service apache24 graceful';
+    case 'haproxy':
+      return `cat ${certDir}/fullchain.pem ${certDir}/privkey.pem > ${certDir}/combined.pem && chmod 600 ${certDir}/combined.pem && service haproxy configtest && service haproxy reload`;
+    case 'traefik':
+      return 'service traefik reload';
+    case 'varnish7':
+      return `cat ${certDir}/fullchain.pem ${certDir}/privkey.pem > ${certDir}/combined.pem && chmod 600 ${certDir}/combined.pem && service hitch reload`;
+    case 'h2o':
+      return 'service h2o reload';
+  }
 }
 
 function isPrivateOrMetadataHost(hostname: string): boolean {
@@ -397,6 +556,62 @@ export function createDefaultHostSettings(): HostSettings {
         createdAt: '2026-11-20 10:15:00 UTC',
       },
     ],
+    ssl: {
+      acmeEmail: 'ssl-admin@datacenter.internal',
+      caProvider: 'letsencrypt-prod',
+      keyType: 'ec-256',
+      autoRenewEnabled: true,
+      renewBeforeDays: 30,
+      behindCloudDefault: true,
+      trustCloudflareIps: true,
+      proxyProtocolV2: false,
+      realIpHeader: 'CF-Connecting-IP',
+      trustedProxyCidrs: '173.245.48.0/20, 103.21.244.0/22, 104.16.0.0/13, 172.64.0.0/13',
+      defaultDnsProvider: 'cloudflare',
+      defaultDnsEnvVar: 'CF_API_TOKEN',
+      certificates: [
+        {
+          id: 'cert-api-direct',
+          primaryDomain: 'api.bsd-edge.example.com',
+          sans: ['www.bsd-edge.example.com'],
+          challengeMode: 'direct-http01',
+          proxyEngine: 'active',
+          behindCloud: false,
+          forceHttps: true,
+          hstsEnabled: true,
+          http2Enabled: true,
+          wildcard: false,
+          status: 'Active',
+          issuer: "Let's Encrypt Production (E6)",
+          keyType: 'ec-256',
+          issuedAt: '2026-11-10 04:00:00 UTC',
+          expiresAt: '2027-02-08 04:00:00 UTC',
+          autoRenew: true,
+          lastDeployHook: 'service nginx configtest && service nginx reload',
+        },
+        {
+          id: 'cert-cloud-wildcard',
+          primaryDomain: '*.cloud.example.com',
+          sans: ['cloud.example.com'],
+          challengeMode: 'behind-cloud-dns01',
+          dnsProvider: 'cloudflare',
+          dnsApiEnvVar: 'CF_API_TOKEN',
+          proxyEngine: 'active',
+          behindCloud: true,
+          forceHttps: true,
+          hstsEnabled: true,
+          http2Enabled: true,
+          wildcard: true,
+          status: 'Active',
+          issuer: "Let's Encrypt Production (E6)",
+          keyType: 'ec-256',
+          issuedAt: '2026-11-18 02:30:00 UTC',
+          expiresAt: '2027-02-16 02:30:00 UTC',
+          autoRenew: true,
+          lastDeployHook: 'service nginx configtest && service nginx reload',
+        },
+      ],
+    },
     ai: {
       endpoints: [
         {
@@ -634,6 +849,8 @@ export function createDefaultHostSettings(): HostSettings {
         },
       ],
     },
+    docker: createDefaultDockerSettings(),
+    orchestration: createDefaultOrchestrationSettings(),
   };
 }
 
@@ -657,6 +874,13 @@ export function hydrateHostSettings(raw?: Partial<HostSettings> | null): HostSet
         ? raw.bsdServices
         : defaults.bsdServices,
     customInstalls: Array.isArray(raw.customInstalls) ? raw.customInstalls : defaults.customInstalls,
+    ssl: {
+      ...defaults.ssl,
+      ...(raw.ssl || {}),
+      certificates: Array.isArray(raw.ssl?.certificates)
+        ? raw.ssl.certificates
+        : defaults.ssl.certificates,
+    },
     ai: {
       endpoints:
         Array.isArray(raw.ai?.endpoints) && raw.ai.endpoints.length > 0
@@ -692,6 +916,24 @@ export function hydrateHostSettings(raw?: Partial<HostSettings> | null): HostSet
       remotes: Array.isArray(raw.backups?.remotes) ? raw.backups.remotes : defaults.backups.remotes,
       history: Array.isArray(raw.backups?.history) ? raw.backups.history : defaults.backups.history,
     },
+    docker: {
+      ...defaults.docker,
+      ...(raw.docker || {}),
+      registries:
+        Array.isArray(raw.docker?.registries) && raw.docker.registries.length > 0
+          ? raw.docker.registries
+          : defaults.docker.registries,
+    },
+    orchestration: {
+      ...defaults.orchestration,
+      ...(raw.orchestration || {}),
+      policies: Array.isArray(raw.orchestration?.policies)
+        ? raw.orchestration.policies
+        : defaults.orchestration.policies,
+      events: Array.isArray(raw.orchestration?.events)
+        ? raw.orchestration.events
+        : defaults.orchestration.events,
+    },
   };
 
   return annotateEnvStatus(merged);
@@ -720,6 +962,27 @@ export function annotateEnvStatus(settings: HostSettings): HostSettings {
     ...r,
     envConfigured: isEnvSet(r.authEnvVar),
   }));
+  if (settings.ssl) {
+    settings.ssl.defaultDnsEnvConfigured = isEnvSet(settings.ssl.defaultDnsEnvVar);
+    settings.ssl.certificates = (settings.ssl.certificates || []).map((cert) => ({
+      ...cert,
+      lastDeployHook:
+        cert.proxyEngine === 'active'
+          ? getEngineDeployHook(settings.activeProxyEngine, certDomainSlug(cert.primaryDomain))
+          : cert.lastDeployHook,
+      dnsEnvConfigured:
+        cert.challengeMode === 'behind-cloud-dns01'
+          ? isEnvSet(cert.dnsApiEnvVar || settings.ssl.defaultDnsEnvVar)
+          : true,
+    }));
+  }
+  if (settings.docker) {
+    settings.docker.dockerHubTokenConfigured = isEnvSet(settings.docker.dockerHubTokenEnvVar);
+    settings.docker.registries = (settings.docker.registries || []).map((reg) => ({
+      ...reg,
+      tokenEnvConfigured: isEnvSet(reg.tokenEnvVar),
+    }));
+  }
   return settings;
 }
 
@@ -1018,4 +1281,490 @@ export function resolveAiEndpointForArea(
     area: resolvedArea,
     endpoint: createDefaultHostSettings().ai.endpoints[0],
   };
+}
+
+// ==================== LET'S ENCRYPT / ACME & MULTI-ENGINE TLS GENERATORS ====================
+
+const CLOUDFLARE_IPV4_DEFAULTS = [
+  '173.245.48.0/20',
+  '103.21.244.0/22',
+  '103.22.200.0/22',
+  '103.31.4.0/22',
+  '141.101.64.0/18',
+  '108.162.192.0/18',
+  '104.16.0.0/13',
+  '104.24.0.0/14',
+  '172.64.0.0/13',
+];
+
+function parseTrustedCidrs(ssl: SslPlatformSettings): string[] {
+  const custom = (ssl.trustedProxyCidrs || '')
+    .split(/[,\s]+/)
+    .map((x) => x.trim())
+    .filter((x) => x && !/[\r\n;'"`$|&<>\\]/.test(x));
+  const combined = ssl.trustCloudflareIps
+    ? [...new Set([...CLOUDFLARE_IPV4_DEFAULTS, ...custom])]
+    : custom;
+  return combined.length > 0 ? combined : ['127.0.0.1/32'];
+}
+
+function getDnsProviderMeta(provider?: SslDnsProvider): SslDnsProviderMeta {
+  return (
+    SSL_DNS_PROVIDERS.find((p) => p.id === provider) ||
+    SSL_DNS_PROVIDERS[0]
+  );
+}
+
+function keyLengthFlag(keyType: SslKeyType): string {
+  switch (keyType) {
+    case 'ec-384':
+      return 'ec-384';
+    case 'rsa-2048':
+      return '2048';
+    case 'rsa-4096':
+      return '4096';
+    case 'ec-256':
+    default:
+      return 'ec-256';
+  }
+}
+
+export function generateAcmeIssueScript(
+  ssl: SslPlatformSettings,
+  activeProxy: ReverseProxyEngine
+): string {
+  const safeEmail = isValidEmail(ssl.acmeEmail) ? ssl.acmeEmail.trim() : 'ssl-admin@datacenter.internal';
+  const serverArg =
+    ssl.caProvider === 'letsencrypt-staging'
+      ? '--server letsencrypt_test'
+      : ssl.caProvider === 'zerossl'
+        ? '--server zerossl'
+        : '--server letsencrypt';
+  const renewDays = Math.max(7, Math.min(85, Math.round(Number(ssl.renewBeforeDays) || 30)));
+
+  const lines: string[] = [
+    '#!/bin/sh',
+    '# /usr/local/etc/daemondeck/acme-ssl.sh — FreeBSD Multi-Engine Let\'s Encrypt Manager',
+    '# Supports Direct (HTTP-01 / TLS-ALPN-01) and Behind-the-Cloud (DNS-01 / Cloudflare / Wildcard)',
+    '# Usage: sh /usr/local/etc/daemondeck/acme-ssl.sh [issue|renew]',
+    'set -eu',
+    '',
+    'ACTION="${1:-issue}"',
+    'ACME_BIN="${ACME_BIN:-/usr/local/sbin/acme.sh}"',
+    'ACME_WEBROOT="/usr/local/www/acme-challenge"',
+    'SSL_BASE="/usr/local/etc/ssl/acme"',
+    `ACME_EMAIL=${shellSingleQuote(safeEmail)}`,
+    `RENEW_DAYS=${renewDays}`,
+    '',
+    'if [ ! -x "$ACME_BIN" ]; then',
+    '  echo "[daemondeck-ssl] Installing FreeBSD security/acme.sh..."',
+    '  pkg install -y security/acme.sh curl ca_root_nss',
+    'fi',
+    '',
+    'mkdir -p "$SSL_BASE" "$ACME_WEBROOT"',
+    'chmod 750 "$SSL_BASE"',
+    '',
+    'if [ "$ACTION" = "renew" ]; then',
+    '  "$ACME_BIN" --cron --home /var/db/acme --days "$RENEW_DAYS"',
+    '  exit 0',
+    'fi',
+    '',
+    `"$ACME_BIN" --register-account -m "$ACME_EMAIL" ${serverArg} || true`,
+    '',
+  ];
+
+  const certs = ssl.certificates || [];
+  if (certs.length === 0) {
+    lines.push('echo "[daemondeck-ssl] No certificates configured yet."');
+  }
+
+  for (const cert of certs) {
+    const targetEngine: ReverseProxyEngine =
+      cert.proxyEngine === 'active' ? activeProxy : cert.proxyEngine;
+    const slug = certDomainSlug(cert.primaryDomain);
+    const certDir = `/usr/local/etc/ssl/acme/${slug}`;
+    const domains = [cert.primaryDomain, ...(cert.sans || [])].filter((d) => isValidCertDomain(d));
+    if (domains.length === 0) continue;
+
+    const domainArgs = domains.map((d) => `-d ${shellSingleQuote(d)}`).join(' ');
+    const keyArg = keyLengthFlag(cert.keyType || ssl.keyType);
+    const reloadCmd = getEngineDeployHook(targetEngine, slug);
+
+    lines.push(
+      `# ---- ${cert.primaryDomain} (${cert.challengeMode} -> ${targetEngine}) ----`,
+      `mkdir -p ${shellSingleQuote(certDir)}`
+    );
+
+    if (cert.challengeMode === 'behind-cloud-dns01') {
+      const prov = getDnsProviderMeta(cert.dnsProvider || ssl.defaultDnsProvider);
+      const envVar = isValidEnvVarName(cert.dnsApiEnvVar || '')
+        ? cert.dnsApiEnvVar!.trim()
+        : prov.defaultEnvVar;
+      lines.push(
+        `if [ -z "\${${envVar}:-}" ]; then`,
+        `  echo "[daemondeck-ssl] WARNING: ${envVar} not set in environment for ${cert.primaryDomain}; skipping DNS-01." >&2`,
+        `else`,
+        `  "$ACME_BIN" --issue ${serverArg} --dns ${prov.acmeShFlag} --keylength ${keyArg} ${domainArgs}`,
+        `  "$ACME_BIN" --install-cert -d ${shellSingleQuote(cert.primaryDomain)} --ecc \\`,
+        `    --key-file ${shellSingleQuote(`${certDir}/privkey.pem`)} \\`,
+        `    --fullchain-file ${shellSingleQuote(`${certDir}/fullchain.pem`)} \\`,
+        `    --reloadcmd ${shellSingleQuote(reloadCmd)}`,
+        `fi`,
+        ''
+      );
+    } else if (cert.challengeMode === 'direct-tls-alpn01') {
+      lines.push(
+        `"$ACME_BIN" --issue ${serverArg} --alpn --keylength ${keyArg} ${domainArgs}`,
+        `"$ACME_BIN" --install-cert -d ${shellSingleQuote(cert.primaryDomain)} --ecc \\`,
+        `  --key-file ${shellSingleQuote(`${certDir}/privkey.pem`)} \\`,
+        `  --fullchain-file ${shellSingleQuote(`${certDir}/fullchain.pem`)} \\`,
+        `  --reloadcmd ${shellSingleQuote(reloadCmd)}`,
+        ''
+      );
+    } else {
+      lines.push(
+        `"$ACME_BIN" --issue ${serverArg} --webroot "$ACME_WEBROOT" --keylength ${keyArg} ${domainArgs}`,
+        `"$ACME_BIN" --install-cert -d ${shellSingleQuote(cert.primaryDomain)} --ecc \\`,
+        `  --key-file ${shellSingleQuote(`${certDir}/privkey.pem`)} \\`,
+        `  --fullchain-file ${shellSingleQuote(`${certDir}/fullchain.pem`)} \\`,
+        `  --reloadcmd ${shellSingleQuote(reloadCmd)}`,
+        ''
+      );
+    }
+  }
+
+  lines.push('echo "[daemondeck-ssl] ACME certificate sync complete."');
+  return lines.join('\n') + '\n';
+}
+
+export function generateEngineSslConfig(
+  engine: ReverseProxyEngine,
+  ssl: SslPlatformSettings
+): string {
+  const certs = (ssl.certificates || []).filter((c) => isValidCertDomain(c.primaryDomain));
+  const trustedCidrs = parseTrustedCidrs(ssl);
+  const hasBehindCloud = ssl.behindCloudDefault || certs.some((c) => c.behindCloud);
+  const realIpHeader: SslRealIpHeader = ssl.realIpHeader || 'CF-Connecting-IP';
+  const safeEmail = isValidEmail(ssl.acmeEmail) ? ssl.acmeEmail.trim() : 'ssl-admin@datacenter.internal';
+
+  switch (engine) {
+    case 'nginx': {
+      const lines = [
+        '# /usr/local/etc/nginx/conf.d/daemondeck-ssl.conf — FreeBSD Nginx TLS & Behind-Cloud Config',
+        '# Reload: service nginx configtest && service nginx reload',
+        '',
+      ];
+      if (hasBehindCloud) {
+        lines.push('# Restore real client IP behind Cloudflare / CDN / Upstream Proxy');
+        for (const cidr of trustedCidrs) {
+          lines.push(`set_real_ip_from ${cidr};`);
+        }
+        lines.push(`real_ip_header ${ssl.proxyProtocolV2 ? 'proxy_protocol' : realIpHeader};`);
+        lines.push('real_ip_recursive on;', '');
+      }
+      for (const c of certs) {
+        const slug = certDomainSlug(c.primaryDomain);
+        const hosts = [c.primaryDomain, ...(c.sans || [])].filter(isValidCertDomain).join(' ');
+        const proxyProto = ssl.proxyProtocolV2 ? ' proxy_protocol' : '';
+        lines.push(
+          `server {`,
+          `    listen 80${proxyProto};`,
+          `    listen [::]:80${proxyProto};`,
+          `    server_name ${hosts};`,
+          `    location ^~ /.well-known/acme-challenge/ { root /usr/local/www/acme-challenge; }`,
+          c.forceHttps ? `    location / { return 301 https://$host$request_uri; }` : `    location / { proxy_pass http://127.0.0.1:8080; }`,
+          `}`,
+          `server {`,
+          `    listen 443 ssl${proxyProto};`,
+          `    listen [::]:443 ssl${proxyProto};`,
+          c.http2Enabled ? `    http2 on;` : `    http2 off;`,
+          `    server_name ${hosts};`,
+          `    ssl_certificate     /usr/local/etc/ssl/acme/${slug}/fullchain.pem;`,
+          `    ssl_certificate_key /usr/local/etc/ssl/acme/${slug}/privkey.pem;`,
+          `    ssl_protocols TLSv1.2 TLSv1.3;`,
+          `    ssl_session_cache shared:SSL:20m;`,
+          ...(c.hstsEnabled ? [`    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;`] : []),
+          `    location / {`,
+          `        proxy_set_header Host $host;`,
+          `        proxy_set_header X-Real-IP $remote_addr;`,
+          `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`,
+          `        proxy_set_header X-Forwarded-Proto $scheme;`,
+          `        proxy_pass http://127.0.0.1:8080;`,
+          `    }`,
+          `}`,
+          ''
+        );
+      }
+      return lines.join('\n');
+    }
+
+    case 'caddy': {
+      const lines = [
+        '# /usr/local/etc/caddy/Caddyfile.ssl — FreeBSD Caddy TLS (Direct HTTP-01 & Behind-Cloud DNS-01)',
+        '# Reload: service caddy reload',
+        '{',
+        `    email ${safeEmail}`,
+        ...(ssl.caProvider === 'letsencrypt-staging'
+          ? ['    acme_ca https://acme-staging-v02.api.letsencrypt.org/directory']
+          : []),
+      ];
+      if (hasBehindCloud) {
+        lines.push(
+          '    servers {',
+          `        trusted_proxies static ${trustedCidrs.join(' ')}`,
+          `        client_ip_headers ${realIpHeader} X-Forwarded-For`,
+          '    }'
+        );
+      }
+      lines.push('}', '');
+
+      for (const c of certs) {
+        const hosts = [c.primaryDomain, ...(c.sans || [])].filter(isValidCertDomain).join(', ');
+        const prov = getDnsProviderMeta(c.dnsProvider || ssl.defaultDnsProvider);
+        const envVar = isValidEnvVarName(c.dnsApiEnvVar || '')
+          ? c.dnsApiEnvVar!.trim()
+          : prov.defaultEnvVar;
+        lines.push(`${hosts} {`);
+        if (c.challengeMode === 'behind-cloud-dns01') {
+          lines.push(
+            '    tls {',
+            `        dns ${prov.caddyModule} {env.${envVar}}`,
+            '        resolvers 1.1.1.1 8.8.8.8',
+            '    }'
+          );
+        } else {
+          const slug = certDomainSlug(c.primaryDomain);
+          lines.push(`    # Native Caddy ACME or acme.sh managed cert:`);
+          lines.push(`    tls /usr/local/etc/ssl/acme/${slug}/fullchain.pem /usr/local/etc/ssl/acme/${slug}/privkey.pem`);
+        }
+        if (c.hstsEnabled) {
+          lines.push('    header Strict-Transport-Security "max-age=31536000; includeSubDomains"');
+        }
+        lines.push('    reverse_proxy 127.0.0.1:8080', '}', '');
+      }
+      return lines.join('\n');
+    }
+
+    case 'apache24': {
+      const lines = [
+        '# /usr/local/etc/apache24/Includes/daemondeck-ssl.conf — FreeBSD Apache 2.4 mod_ssl & mod_remoteip',
+        '# Reload: service apache24 configtest && service apache24 graceful',
+        '',
+        'SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1',
+        'SSLHonorCipherOrder off',
+      ];
+      if (hasBehindCloud) {
+        lines.push(
+          '',
+          '# Behind-Cloud Real IP restoration (requires mod_remoteip)',
+          `RemoteIPHeader ${realIpHeader}`,
+          ...trustedCidrs.map((cidr) => `RemoteIPTrustedProxy ${cidr}`),
+          ''
+        );
+      }
+      for (const c of certs) {
+        const slug = certDomainSlug(c.primaryDomain);
+        const aliases = (c.sans || []).filter(isValidCertDomain);
+        lines.push(
+          '<VirtualHost *:80>',
+          `    ServerName ${c.primaryDomain}`,
+          ...(aliases.length > 0 ? [`    ServerAlias ${aliases.join(' ')}`] : []),
+          '    Alias /.well-known/acme-challenge/ /usr/local/www/acme-challenge/.well-known/acme-challenge/',
+          ...(c.forceHttps
+            ? ['    RewriteEngine On', '    RewriteCond %{REQUEST_URI} !^/\\.well-known/acme-challenge/', '    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]']
+            : []),
+          '</VirtualHost>',
+          '<VirtualHost *:443>',
+          `    ServerName ${c.primaryDomain}`,
+          ...(aliases.length > 0 ? [`    ServerAlias ${aliases.join(' ')}`] : []),
+          '    SSLEngine on',
+          ...(c.http2Enabled ? ['    Protocols h2 http/1.1'] : []),
+          `    SSLCertificateFile      /usr/local/etc/ssl/acme/${slug}/fullchain.pem`,
+          `    SSLCertificateKeyFile   /usr/local/etc/ssl/acme/${slug}/privkey.pem`,
+          ...(c.hstsEnabled ? ['    Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"'] : []),
+          '    ProxyPreserveHost On',
+          '    ProxyPass / http://127.0.0.1:8080/',
+          '    ProxyPassReverse / http://127.0.0.1:8080/',
+          '</VirtualHost>',
+          ''
+        );
+      }
+      return lines.join('\n');
+    }
+
+    case 'haproxy': {
+      const proxyFlag = ssl.proxyProtocolV2 ? ' accept-proxy' : '';
+      const crtListLines = certs.map(
+        (c) => `    # combined.pem = fullchain.pem + privkey.pem for ${c.primaryDomain}`
+      );
+      const crtArgs = certs
+        .map((c) => `crt /usr/local/etc/ssl/acme/${certDomainSlug(c.primaryDomain)}/combined.pem`)
+        .join(' ');
+      const lines = [
+        '# /usr/local/etc/haproxy.ssl.cfg — FreeBSD HAProxy TLS Termination & Behind-Cloud Frontend',
+        '# Reload: service haproxy configtest && service haproxy reload',
+        '',
+        'global',
+        '    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets',
+        '    tune.ssl.default-dh-param 2048',
+        '',
+        'frontend https_ingress',
+        `    bind *:80${proxyFlag}`,
+        `    bind *:443${proxyFlag} ssl ${crtArgs || 'crt /usr/local/etc/ssl/acme/'} alpn h2,http/1.1`,
+        ...crtListLines,
+        '    mode http',
+        '    option forwardfor',
+        ...(hasBehindCloud
+          ? [
+              `    # Trust upstream CDN / Cloudflare header: ${realIpHeader}`,
+              `    http-request set-header X-Real-IP %[req.hdr(${realIpHeader})] if { req.hdr(${realIpHeader}) -m found }`,
+            ]
+          : []),
+        '    acl is_acme path_beg /.well-known/acme-challenge/',
+        '    http-request redirect scheme https code 301 unless { ssl_fc } || is_acme',
+        '    http-response set-header Strict-Transport-Security "max-age=31536000; includeSubDomains" if { ssl_fc }',
+        '    use_backend acme_webroot if is_acme',
+        '    default_backend vnet_jail_upstreams',
+        '',
+        'backend acme_webroot',
+        '    server local_acme 127.0.0.1:8888',
+        '',
+        'backend vnet_jail_upstreams',
+        '    server jail_app 127.0.0.1:8080 check',
+        '',
+      ];
+      return lines.join('\n');
+    }
+
+    case 'traefik': {
+      const dnsProv = getDnsProviderMeta(ssl.defaultDnsProvider);
+      const lines = [
+        '# /usr/local/etc/traefik/traefik-ssl.yml — FreeBSD Traefik Static + Dynamic TLS Config',
+        '# Reload: service traefik reload',
+        '',
+        'entryPoints:',
+        '  web:',
+        '    address: ":80"',
+        '    http:',
+        '      redirections:',
+        '        entryPoint:',
+        '          to: websecure',
+        '          scheme: https',
+        '  websecure:',
+        '    address: ":443"',
+        ...(hasBehindCloud
+          ? [
+              '    forwardedHeaders:',
+              '      trustedIPs:',
+              ...trustedCidrs.map((cidr) => `        - "${cidr}"`),
+              ...(ssl.proxyProtocolV2
+                ? ['    proxyProtocol:', '      trustedIPs:', ...trustedCidrs.map((cidr) => `        - "${cidr}"`)]
+                : []),
+            ]
+          : []),
+        '',
+        'certificatesResolvers:',
+        '  letsencrypt:',
+        '    acme:',
+        `      email: "${safeEmail}"`,
+        '      storage: "/var/db/traefik/acme.json"',
+        ...(ssl.caProvider === 'letsencrypt-staging'
+          ? ['      caServer: "https://acme-staging-v02.api.letsencrypt.org/directory"']
+          : []),
+        '      dnsChallenge:',
+        `        provider: "${dnsProv.traefikProvider}"`,
+        '        resolvers:',
+        '          - "1.1.1.1:53"',
+        '          - "8.8.8.8:53"',
+        '',
+        '# Dynamic file provider certificates (from acme.sh deploy hooks):',
+        'tls:',
+        '  certificates:',
+        ...certs.flatMap((c) => {
+          const slug = certDomainSlug(c.primaryDomain);
+          return [
+            `    - certFile: "/usr/local/etc/ssl/acme/${slug}/fullchain.pem"`,
+            `      keyFile: "/usr/local/etc/ssl/acme/${slug}/privkey.pem"`,
+          ];
+        }),
+        '',
+      ];
+      return lines.join('\n');
+    }
+
+    case 'varnish7': {
+      const lines = [
+        '# /usr/local/etc/hitch/hitch.conf — FreeBSD Varnish 7 + Hitch TLS Terminator',
+        '# Varnish 7 does not terminate TLS natively; Hitch terminates TLS on :443 and speaks PROXY v2 to Varnish :6086.',
+        '# Install: pkg install -y www/varnish7 security/hitch',
+        '# Reload:  service hitch reload',
+        '',
+        'frontend = "[*]:443"',
+        'backend = "[127.0.0.1]:6086"',
+        'write-proxy-v2 = on',
+        ...(ssl.proxyProtocolV2 ? ['proxy-proxy = on'] : []),
+        'alpn-protos = "h2, http/1.1"',
+        'tls-protos = TLSv1.2 TLSv1.3',
+        'user = "_hitch"',
+        'group = "_hitch"',
+        '',
+        '# Combined PEM bundles (fullchain.pem + privkey.pem) deployed by acme.sh:',
+        ...certs.map((c) => `pem-file = "/usr/local/etc/ssl/acme/${certDomainSlug(c.primaryDomain)}/combined.pem"`),
+        '',
+        '# In /etc/rc.conf for Varnish 7:',
+        '# varnishd_listen="127.0.0.1:6086,PROXY :80"',
+        ...(hasBehindCloud
+          ? [
+              `# In /usr/local/etc/varnish/default.vcl (sub vcl_recv):`,
+              `# if (req.http.${realIpHeader}) { set req.http.X-Real-IP = req.http.${realIpHeader}; }`,
+            ]
+          : []),
+        '',
+      ];
+      return lines.join('\n');
+    }
+
+    case 'h2o': {
+      const lines = [
+        '# /usr/local/etc/h2o/h2o-ssl.conf — FreeBSD H2O HTTP/2 & HTTP/3 TLS Config',
+        '# Reload: service h2o reload',
+        '',
+        'hosts:',
+      ];
+      for (const c of certs) {
+        const slug = certDomainSlug(c.primaryDomain);
+        lines.push(
+          `  "${c.primaryDomain}:443":`,
+          '    listen:',
+          '      port: 443',
+          '      ssl:',
+          `        certificate-file: /usr/local/etc/ssl/acme/${slug}/fullchain.pem`,
+          `        key-file: /usr/local/etc/ssl/acme/${slug}/privkey.pem`,
+          '        minimum-version: TLSv1.2',
+          ...(c.hstsEnabled
+            ? ['    header.add: "Strict-Transport-Security: max-age=31536000; includeSubDomains"']
+            : []),
+          '    paths:',
+          '      "/":',
+          '        proxy.reverse.url: http://127.0.0.1:8080/',
+          '        proxy.preserve-host: ON',
+          ...(hasBehindCloud
+            ? [`        # Behind-Cloud client header preserved: ${realIpHeader}`]
+            : []),
+          `  "${c.primaryDomain}:80":`,
+          '    listen:',
+          '      port: 80',
+          '    paths:',
+          '      "/.well-known/acme-challenge":',
+          '        file.dir: /usr/local/www/acme-challenge/.well-known/acme-challenge',
+          '      "/":',
+          c.forceHttps
+            ? `        redirect: https://${c.primaryDomain}/`
+            : '        proxy.reverse.url: http://127.0.0.1:8080/',
+          ''
+        );
+      }
+      return lines.join('\n');
+    }
+  }
 }

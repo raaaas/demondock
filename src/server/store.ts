@@ -55,13 +55,21 @@ import {
   shellDoubleQuoteEscape,
 } from './security';
 import {
+  SSL_DNS_PROVIDERS,
+  VALID_PROXY_ENGINES,
   annotateEnvStatus,
+  certDomainSlug,
   createDefaultHostSettings,
+  generateAcmeIssueScript,
   generateBackupPolicyConf,
+  generateEngineSslConfig,
   generateNewsyslogConf,
   generatePkgReposConf,
   generateServicesInstallScript,
+  getEngineDeployHook,
   hydrateHostSettings,
+  isValidCertDomain,
+  isValidCidrList,
   isValidEmail,
   isValidEnvVarName,
   isValidRepoName,
@@ -70,6 +78,18 @@ import {
   pruneBackupsByPolicy,
   validateSafeExternalUrl,
 } from './settingsEngine';
+import {
+  evaluateHealthProbe,
+  evaluateResourceLimits,
+  generateDockerRegistryConfig,
+  generateOrchestratorWatchdogScript,
+  inferDefaultPortForImage,
+  isValidDockerImageRef,
+  isValidDockerTag,
+  isValidHealthPath,
+  isValidNoProxyList,
+  validateProxyUrlOptional,
+} from './orchestratorEngine';
 import type {
   AiAreaRouting,
   AiEndpointConfig,
@@ -81,10 +101,26 @@ import type {
   BackupSettings,
   BasicPolicyRules,
   CustomSourceInstall,
+  DockerRegistryEntry,
+  DockerRegistrySettings,
+  HealthCheckProtocol,
+  HealthFailAction,
+  HealthTriggerMode,
+  LimitBreachAction,
   LogRotationSettings,
+  OrchestrationEvent,
+  OrchestrationPolicy,
+  OrchestrationSettings,
   PkgRepoEntry,
   ReverseProxyEngine,
   ScopedUserAccount,
+  SslCaProvider,
+  SslCertificateRecord,
+  SslChallengeMode,
+  SslDnsProvider,
+  SslKeyType,
+  SslPlatformSettings,
+  SslRealIpHeader,
 } from '../types/freebsd';
 
 export const TRANSPILER_PRESETS: TranspilerPreset[] = [
@@ -372,6 +408,9 @@ run_rc_command "\$1"`;
     cpuLimitPct: params.cpuLimitPct,
     memUsedMb: params.memUsedMb,
     memLimitMb: params.memLimitMb,
+    hddUsedGb: Math.max(0.4, Number(((params.memUsedMb / 256) + 1.2).toFixed(1))),
+    hddLimitGb: 25,
+    healthStatus: params.state === 'Running' ? 'Healthy' : 'Unknown',
     baseTemplate: params.baseTemplate,
     linuxulator: params.linuxulator,
     readOnlyRoot: false,
@@ -1000,6 +1039,9 @@ export class DaemonDeckStore {
               bindAddress: inferredAddr,
               portAuthEnabled: Boolean(j.portAuthEnabled),
               portAuthUser: j.portAuthUser,
+              hddUsedGb: typeof j.hddUsedGb === 'number' ? j.hddUsedGb : 1.4,
+              hddLimitGb: typeof j.hddLimitGb === 'number' ? j.hddLimitGb : 25,
+              healthStatus: j.healthStatus || (j.state === 'Running' ? 'Healthy' : 'Unknown'),
             };
           });
           parsed.settings = hydrateHostSettings(parsed.settings);
@@ -1285,6 +1327,56 @@ export class DaemonDeckStore {
       files.push({
         relativePath: 'usr/local/etc/daemondeck/backup-policy.conf',
         sizeBytes: Buffer.byteLength(backupPolicyText),
+        category: 'settings',
+      });
+
+      const acmeScriptText = generateAcmeIssueScript(
+        this.state.settings.ssl,
+        this.state.settings.activeProxyEngine
+      );
+      this.safeWriteArtifactTo(stagingDir, 'usr/local/etc/daemondeck/acme-ssl.sh', acmeScriptText);
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/acme-ssl.sh',
+        sizeBytes: Buffer.byteLength(acmeScriptText),
+        category: 'settings',
+      });
+
+      const activeEngine = this.state.settings.activeProxyEngine;
+      const engineSslPath = `usr/local/etc/daemondeck/ssl-${activeEngine}.conf`;
+      const engineSslText = generateEngineSslConfig(activeEngine, this.state.settings.ssl);
+      this.safeWriteArtifactTo(stagingDir, engineSslPath, engineSslText);
+      files.push({
+        relativePath: engineSslPath,
+        sizeBytes: Buffer.byteLength(engineSslText),
+        category: 'settings',
+      });
+
+      const dockerCfgText = generateDockerRegistryConfig(this.state.settings.docker);
+      this.safeWriteArtifactTo(
+        stagingDir,
+        'usr/local/etc/daemondeck/docker-registry.conf',
+        dockerCfgText
+      );
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/docker-registry.conf',
+        sizeBytes: Buffer.byteLength(dockerCfgText),
+        category: 'settings',
+      });
+
+      const watchdogText = generateOrchestratorWatchdogScript(
+        this.state.settings.orchestration,
+        this.state.jails,
+        this.state.domains,
+        this.state.settings.activeProxyEngine
+      );
+      this.safeWriteArtifactTo(
+        stagingDir,
+        'usr/local/etc/daemondeck/autoscale-watchdog.sh',
+        watchdogText
+      );
+      files.push({
+        relativePath: 'usr/local/etc/daemondeck/autoscale-watchdog.sh',
+        sizeBytes: Buffer.byteLength(watchdogText),
         category: 'settings',
       });
 
@@ -1803,6 +1895,8 @@ export class DaemonDeckStore {
     bridgeIface?: string;
     cpuLimitPct?: number;
     memLimitMb?: number;
+    hddLimitGb?: number;
+    replicaOf?: string;
     cmd?: string;
     ports?: string;
     volumes?: string;
@@ -1835,6 +1929,7 @@ export class DaemonDeckStore {
     const cmd = input.cmd?.trim() || '/bin/sh /etc/rc';
     const cpuLimitPct = Math.max(25, Number(input.cpuLimitPct) || 200);
     const memLimitMb = Math.max(128, Number(input.memLimitMb) || 2048);
+    const hddLimitGb = Math.max(1, Math.min(2000, Math.round(Number(input.hddLimitGb) || 20)));
     const baseTemplate = input.baseTemplate || this.state.settings.baseRelease;
 
     const bindMode: 'local' | 'vnet' | 'all' =
@@ -1983,6 +2078,10 @@ ${safeId} {
       linuxulator: baseTemplate.includes('linuxulator'),
       readOnlyRoot: Boolean(input.readOnlyRoot),
       restartPolicy,
+      hddUsedGb: 0.34,
+      hddLimitGb,
+      replicaOf: input.replicaOf,
+      healthStatus: 'Healthy',
       user: 'root',
       workdir: '/app',
       cmd,
@@ -2038,7 +2137,7 @@ ${safeId} {
       name: jail.zfsDataset,
       mountpoint: `/${jail.zfsDataset}`,
       usedGb: 0.34,
-      quotaGb: 20,
+      quotaGb: hddLimitGb,
       compression: 'lz4',
       recordsize: '128k',
       ownerJail: cleanName,
@@ -2954,6 +3053,11 @@ ${safeId} {
     this.state.settings.activeProxyEngine = target;
     const svc = this.state.settings.bsdServices.find((s) => s.proxyKey === target);
     if (svc) svc.installed = true;
+    for (const cert of this.state.settings.ssl?.certificates || []) {
+      if (cert.proxyEngine === 'active') {
+        cert.lastDeployHook = getEngineDeployHook(target, certDomainSlug(cert.primaryDomain));
+      }
+    }
     this.addLog('NOTICE', 'DAEMONS', `proxy: switched active FreeBSD reverse proxy engine to ${svc?.name || target} (${svc?.portOrigin || target})`);
     this.materializeAllArtifacts();
     this.persist();
@@ -3672,5 +3776,1057 @@ ${safeId} {
       this.persist();
     }
     return { ok: true };
+  }
+
+  // ==================== LET'S ENCRYPT / ACME MULTI-ENGINE SSL ====================
+
+  public updateSslSettings(
+    patch: Partial<SslPlatformSettings>
+  ): { ok: boolean; error?: string } {
+    const cur = this.state.settings.ssl;
+    const acmeEmail = String(patch.acmeEmail ?? cur.acmeEmail).trim();
+    if (!isValidEmail(acmeEmail)) {
+      return { ok: false, error: 'Enter a valid ACME account email address.' };
+    }
+
+    const validCas: SslCaProvider[] = ['letsencrypt-prod', 'letsencrypt-staging', 'zerossl'];
+    const caProvider: SslCaProvider = validCas.includes(patch.caProvider as SslCaProvider)
+      ? (patch.caProvider as SslCaProvider)
+      : cur.caProvider;
+
+    const validKeys: SslKeyType[] = ['ec-256', 'ec-384', 'rsa-2048', 'rsa-4096'];
+    const keyType: SslKeyType = validKeys.includes(patch.keyType as SslKeyType)
+      ? (patch.keyType as SslKeyType)
+      : cur.keyType;
+
+    const validHeaders: SslRealIpHeader[] = ['CF-Connecting-IP', 'X-Forwarded-For', 'X-Real-IP'];
+    const realIpHeader: SslRealIpHeader = validHeaders.includes(patch.realIpHeader as SslRealIpHeader)
+      ? (patch.realIpHeader as SslRealIpHeader)
+      : cur.realIpHeader;
+
+    const trustedProxyCidrs = String(patch.trustedProxyCidrs ?? cur.trustedProxyCidrs).trim();
+    if (!isValidCidrList(trustedProxyCidrs)) {
+      return {
+        ok: false,
+        error: 'Trusted proxy CIDRs must be comma-separated IPv4/IPv6 addresses or CIDR blocks.',
+      };
+    }
+
+    const validDnsProviders = new Set(SSL_DNS_PROVIDERS.map((p) => p.id));
+    const defaultDnsProvider: SslDnsProvider = validDnsProviders.has(
+      patch.defaultDnsProvider as SslDnsProvider
+    )
+      ? (patch.defaultDnsProvider as SslDnsProvider)
+      : cur.defaultDnsProvider;
+
+    const defaultDnsEnvVar = String(patch.defaultDnsEnvVar ?? cur.defaultDnsEnvVar)
+      .trim()
+      .toUpperCase();
+    if (!isValidEnvVarName(defaultDnsEnvVar)) {
+      return {
+        ok: false,
+        error: 'Default DNS API env variable must use UPPER_SNAKE_CASE (e.g. CF_API_TOKEN).',
+      };
+    }
+
+    this.state.settings.ssl = {
+      ...cur,
+      acmeEmail,
+      caProvider,
+      keyType,
+      autoRenewEnabled:
+        typeof patch.autoRenewEnabled === 'boolean' ? patch.autoRenewEnabled : cur.autoRenewEnabled,
+      renewBeforeDays: Math.max(7, Math.min(85, Math.round(Number(patch.renewBeforeDays ?? cur.renewBeforeDays) || 30))),
+      behindCloudDefault:
+        typeof patch.behindCloudDefault === 'boolean'
+          ? patch.behindCloudDefault
+          : cur.behindCloudDefault,
+      trustCloudflareIps:
+        typeof patch.trustCloudflareIps === 'boolean'
+          ? patch.trustCloudflareIps
+          : cur.trustCloudflareIps,
+      proxyProtocolV2:
+        typeof patch.proxyProtocolV2 === 'boolean' ? patch.proxyProtocolV2 : cur.proxyProtocolV2,
+      realIpHeader,
+      trustedProxyCidrs,
+      defaultDnsProvider,
+      defaultDnsEnvVar,
+    };
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `acme-ssl: updated global Let's Encrypt settings (ca=${caProvider}, behindCloud=${this.state.settings.ssl.behindCloudDefault}, dns=${defaultDnsProvider})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public issueSslCertificate(input: {
+    primaryDomain: string;
+    sans?: string[] | string;
+    challengeMode?: SslChallengeMode;
+    dnsProvider?: SslDnsProvider;
+    dnsApiEnvVar?: string;
+    proxyEngine?: ReverseProxyEngine | 'active';
+    behindCloud?: boolean;
+    forceHttps?: boolean;
+    hstsEnabled?: boolean;
+    http2Enabled?: boolean;
+    autoRenew?: boolean;
+    keyType?: SslKeyType;
+  }): { ok: boolean; certificate?: SslCertificateRecord; error?: string } {
+    const primaryDomain = String(input.primaryDomain || '').trim().toLowerCase();
+    if (!isValidCertDomain(primaryDomain)) {
+      return {
+        ok: false,
+        error: 'Enter a valid domain or wildcard (e.g. app.example.com or *.cloud.example.com).',
+      };
+    }
+
+    const rawSans = Array.isArray(input.sans)
+      ? input.sans
+      : String(input.sans || '')
+          .split(/[,\s]+/)
+          .filter(Boolean);
+    const sans: string[] = [];
+    for (const s of rawSans) {
+      const clean = String(s).trim().toLowerCase();
+      if (!clean || clean === primaryDomain) continue;
+      if (!isValidCertDomain(clean)) {
+        return { ok: false, error: `Invalid SAN domain "${clean}".` };
+      }
+      if (!sans.includes(clean)) sans.push(clean);
+    }
+    if (sans.length > 12) {
+      return { ok: false, error: 'Maximum 12 Subject Alternative Names (SANs) per certificate.' };
+    }
+
+    const validModes: SslChallengeMode[] = [
+      'direct-http01',
+      'direct-tls-alpn01',
+      'behind-cloud-dns01',
+    ];
+    const challengeMode: SslChallengeMode = validModes.includes(
+      input.challengeMode as SslChallengeMode
+    )
+      ? (input.challengeMode as SslChallengeMode)
+      : 'direct-http01';
+
+    const wildcard = primaryDomain.startsWith('*.') || sans.some((s) => s.startsWith('*.'));
+    if (wildcard && challengeMode !== 'behind-cloud-dns01') {
+      return {
+        ok: false,
+        error:
+          "Let's Encrypt requires Behind-Cloud DNS-01 challenge for wildcard (*.domain) certificates.",
+      };
+    }
+
+    const validDnsProviders = new Set(SSL_DNS_PROVIDERS.map((p) => p.id));
+    let dnsProvider: SslDnsProvider | undefined;
+    let dnsApiEnvVar: string | undefined;
+    if (challengeMode === 'behind-cloud-dns01') {
+      dnsProvider = validDnsProviders.has(input.dnsProvider as SslDnsProvider)
+        ? (input.dnsProvider as SslDnsProvider)
+        : this.state.settings.ssl.defaultDnsProvider;
+      const provMeta = SSL_DNS_PROVIDERS.find((p) => p.id === dnsProvider);
+      dnsApiEnvVar = String(
+        input.dnsApiEnvVar || provMeta?.defaultEnvVar || this.state.settings.ssl.defaultDnsEnvVar
+      )
+        .trim()
+        .toUpperCase();
+      if (!isValidEnvVarName(dnsApiEnvVar)) {
+        return {
+          ok: false,
+          error: 'DNS API token env variable must use UPPER_SNAKE_CASE (e.g. CF_API_TOKEN).',
+        };
+      }
+    }
+
+    const proxyEngine: ReverseProxyEngine | 'active' =
+      input.proxyEngine === 'active' ||
+      VALID_PROXY_ENGINES.includes(input.proxyEngine as ReverseProxyEngine)
+        ? (input.proxyEngine as ReverseProxyEngine | 'active')
+        : 'active';
+
+    const resolvedEngine: ReverseProxyEngine =
+      proxyEngine === 'active' ? this.state.settings.activeProxyEngine : proxyEngine;
+
+    const validKeys: SslKeyType[] = ['ec-256', 'ec-384', 'rsa-2048', 'rsa-4096'];
+    const keyType: SslKeyType = validKeys.includes(input.keyType as SslKeyType)
+      ? (input.keyType as SslKeyType)
+      : this.state.settings.ssl.keyType;
+
+    const now = new Date();
+    const expiry = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
+    const ca = this.state.settings.ssl.caProvider;
+    const issuer =
+      ca === 'letsencrypt-staging'
+        ? "Let's Encrypt Staging (STAGING)"
+        : ca === 'zerossl'
+          ? 'ZeroSSL ACME ECC'
+          : "Let's Encrypt Production (E6)";
+
+    const slug = certDomainSlug(primaryDomain);
+    const cert: SslCertificateRecord = {
+      id: `cert-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      primaryDomain,
+      sans,
+      challengeMode,
+      dnsProvider,
+      dnsApiEnvVar,
+      proxyEngine,
+      behindCloud:
+        challengeMode === 'behind-cloud-dns01'
+          ? true
+          : typeof input.behindCloud === 'boolean'
+            ? input.behindCloud
+            : this.state.settings.ssl.behindCloudDefault,
+      forceHttps: input.forceHttps !== false,
+      hstsEnabled: input.hstsEnabled !== false,
+      http2Enabled: input.http2Enabled !== false,
+      wildcard,
+      status: ca === 'letsencrypt-staging' ? 'Staging' : 'Active',
+      issuer,
+      keyType,
+      issuedAt: isoUtc(),
+      expiresAt: expiry.toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+      autoRenew: input.autoRenew !== false,
+      lastDeployHook: getEngineDeployHook(resolvedEngine, slug),
+    };
+
+    const existingIdx = this.state.settings.ssl.certificates.findIndex(
+      (c) => c.primaryDomain === primaryDomain
+    );
+    if (existingIdx >= 0) {
+      this.state.settings.ssl.certificates[existingIdx] = cert;
+    } else {
+      this.state.settings.ssl.certificates.unshift(cert);
+    }
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `acme-ssl: issued ${challengeMode} certificate for ${primaryDomain} (${resolvedEngine}, ${issuer})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, certificate: cert };
+  }
+
+  public renewSslCertificate(id: string): { ok: boolean; error?: string } {
+    const cert = this.state.settings.ssl.certificates.find((c) => c.id === id);
+    if (!cert) return { ok: false, error: 'Certificate not found.' };
+
+    const resolvedEngine: ReverseProxyEngine =
+      cert.proxyEngine === 'active' ? this.state.settings.activeProxyEngine : cert.proxyEngine;
+    const expiry = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
+    cert.issuedAt = isoUtc();
+    cert.expiresAt = expiry.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    cert.status =
+      this.state.settings.ssl.caProvider === 'letsencrypt-staging' ? 'Staging' : 'Active';
+    cert.lastDeployHook = getEngineDeployHook(resolvedEngine, certDomainSlug(cert.primaryDomain));
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `acme-ssl: renewed certificate for ${cert.primaryDomain} and deployed to ${resolvedEngine}`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public toggleSslAutoRenew(id: string): { ok: boolean; error?: string } {
+    const cert = this.state.settings.ssl.certificates.find((c) => c.id === id);
+    if (!cert) return { ok: false, error: 'Certificate not found.' };
+    cert.autoRenew = !cert.autoRenew;
+    this.addLog(
+      'NOTICE',
+      'DAEMONS',
+      `acme-ssl: ${cert.autoRenew ? 'enabled' : 'paused'} auto-renew for ${cert.primaryDomain}`
+    );
+    this.persist();
+    return { ok: true };
+  }
+
+  public deleteSslCertificate(id: string): { ok: boolean } {
+    const existing = this.state.settings.ssl.certificates.find((c) => c.id === id);
+    this.state.settings.ssl.certificates = this.state.settings.ssl.certificates.filter(
+      (c) => c.id !== id
+    );
+    if (existing) {
+      this.addLog('NOTICE', 'DAEMONS', `acme-ssl: removed certificate record for ${existing.primaryDomain}`);
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public getSslEnginePreview(rawEngine?: string): {
+    engine: ReverseProxyEngine;
+    config: string;
+    acmeScript: string;
+  } {
+    const engine: ReverseProxyEngine = VALID_PROXY_ENGINES.includes(
+      rawEngine as ReverseProxyEngine
+    )
+      ? (rawEngine as ReverseProxyEngine)
+      : this.state.settings.activeProxyEngine;
+    return {
+      engine,
+      config: generateEngineSslConfig(engine, this.state.settings.ssl),
+      acmeScript: generateAcmeIssueScript(this.state.settings.ssl, engine),
+    };
+  }
+
+  // ==================== DIRECT DOCKER HUB DEPLOYMENT & REGISTRY SETTINGS ====================
+
+  public deployDockerImage(input: {
+    image: string;
+    tag?: string;
+    name?: string;
+    port?: number;
+    hostPort?: number;
+    cpuLimitPct?: number;
+    memLimitMb?: number;
+    hddLimitGb?: number;
+    bindMode?: 'local' | 'vnet' | 'all';
+    bindAddress?: string;
+    portAuthEnabled?: boolean;
+    portAuthUser?: string;
+    portAuthPassword?: string;
+  }): { ok: boolean; jail?: JailRecord; error?: string } {
+    const rawImage = String(input.image || '').trim().toLowerCase();
+    if (!isValidDockerImageRef(rawImage)) {
+      return {
+        ok: false,
+        error: 'Enter a valid Docker image name (e.g. redis, nginx, postgres, or grafana/grafana).',
+      };
+    }
+
+    const [baseImage, embeddedTag] = rawImage.split(':');
+    const tag = String(input.tag || embeddedTag || 'latest').trim();
+    if (!isValidDockerTag(tag)) {
+      return { ok: false, error: 'Invalid Docker tag format.' };
+    }
+
+    const containerPort =
+      Number.isFinite(Number(input.port)) && isValidPort(Number(input.port))
+        ? Number(input.port)
+        : inferDefaultPortForImage(baseImage);
+    const hostPort =
+      Number.isFinite(Number(input.hostPort)) && isValidPort(Number(input.hostPort))
+        ? Number(input.hostPort)
+        : containerPort;
+
+    const baseSlug = sanitizeHostname(
+      input.name?.trim() || baseImage.split('/').pop() || 'docker-app'
+    );
+    let uniqueName = baseSlug.length >= 2 ? baseSlug : `oci-${Date.now().toString(36).slice(-4)}`;
+    if (this.state.jails.some((j) => j.name === uniqueName)) {
+      uniqueName = `${uniqueName}-${Math.floor(Math.random() * 90 + 10)}`;
+    }
+
+    const bindMode: 'local' | 'vnet' | 'all' =
+      input.bindMode === 'local' || input.bindMode === 'vnet' || input.bindMode === 'all'
+        ? input.bindMode
+        : 'local';
+
+    const dockerfile = [
+      `FROM ${baseImage}:${tag}`,
+      `WORKDIR /app`,
+      `EXPOSE ${containerPort}/tcp`,
+      `CMD ["/bin/sh", "-c", "exec /usr/local/bin/daemon-entry"]`,
+    ].join('\n');
+
+    const deployed = this.deployFromOci({
+      mode: 'dockerfile',
+      source: dockerfile,
+      stackName: uniqueName,
+      bindMode,
+      bindAddress: input.bindAddress,
+      hostPort: bindMode === 'vnet' ? undefined : hostPort,
+      portAuthEnabled: Boolean(input.portAuthEnabled),
+      portAuthUser: input.portAuthUser,
+      portAuthPassword: input.portAuthPassword,
+    });
+
+    if (!deployed.ok || !deployed.jails?.length) {
+      return {
+        ok: false,
+        error: deployed.errors?.[0] || 'Failed to deploy Docker image into FreeBSD VNET jail.',
+      };
+    }
+
+    const jail = deployed.jails[0];
+    if (Number.isFinite(Number(input.cpuLimitPct)) && Number(input.cpuLimitPct) >= 25) {
+      jail.cpuLimitPct = Math.min(1600, Math.round(Number(input.cpuLimitPct)));
+    }
+    if (Number.isFinite(Number(input.memLimitMb)) && Number(input.memLimitMb) >= 128) {
+      jail.memLimitMb = Math.min(65536, Math.round(Number(input.memLimitMb)));
+    }
+    const hddLimitGb =
+      Number.isFinite(Number(input.hddLimitGb)) && Number(input.hddLimitGb) >= 1
+        ? Math.min(2000, Math.round(Number(input.hddLimitGb)))
+        : 20;
+    jail.hddLimitGb = hddLimitGb;
+    jail.hddUsedGb = 0.4;
+    jail.healthStatus = 'Healthy';
+
+    const ds = this.state.datasets.find((d) => d.name === jail.zfsDataset);
+    if (ds) ds.quotaGb = hddLimitGb;
+
+    this.addLog(
+      'INFO',
+      'JAILS',
+      `docker-hub: pulled & transpiled ${baseImage}:${tag} -> VNET jail "${jail.name}" (JID #${jail.jid}, CPU ${jail.cpuLimitPct}%, RAM ${jail.memLimitMb}MB, HDD ${hddLimitGb}GB)`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, jail };
+  }
+
+  public updateDockerSettings(patch: Partial<DockerRegistrySettings>): {
+    ok: boolean;
+    error?: string;
+  } {
+    const cur = this.state.settings.docker;
+    const username =
+      patch.dockerHubUsername !== undefined
+        ? sanitizeSingleLine(String(patch.dockerHubUsername), 64).trim()
+        : cur.dockerHubUsername;
+    const tokenEnvVar =
+      patch.dockerHubTokenEnvVar !== undefined
+        ? String(patch.dockerHubTokenEnvVar).trim().toUpperCase()
+        : cur.dockerHubTokenEnvVar;
+    if (tokenEnvVar && !isValidEnvVarName(tokenEnvVar)) {
+      return {
+        ok: false,
+        error: 'Docker token env variable must use UPPER_SNAKE_CASE (e.g. DOCKER_HUB_TOKEN).',
+      };
+    }
+
+    const mirrorCheck = validateProxyUrlOptional(
+      patch.registryMirrorUrl !== undefined ? String(patch.registryMirrorUrl) : cur.registryMirrorUrl
+    );
+    if (!mirrorCheck.ok) {
+      return { ok: false, error: `Registry mirror URL: ${mirrorCheck.error}` };
+    }
+    const httpCheck = validateProxyUrlOptional(
+      patch.httpProxy !== undefined ? String(patch.httpProxy) : cur.httpProxy
+    );
+    if (!httpCheck.ok) {
+      return { ok: false, error: `HTTP Proxy URL: ${httpCheck.error}` };
+    }
+    const httpsCheck = validateProxyUrlOptional(
+      patch.httpsProxy !== undefined ? String(patch.httpsProxy) : cur.httpsProxy
+    );
+    if (!httpsCheck.ok) {
+      return { ok: false, error: `HTTPS Proxy URL: ${httpsCheck.error}` };
+    }
+
+    const noProxy =
+      patch.noProxy !== undefined ? String(patch.noProxy).trim() : cur.noProxy;
+    if (!isValidNoProxyList(noProxy)) {
+      return { ok: false, error: 'NO_PROXY contains invalid characters.' };
+    }
+
+    this.state.settings.docker = {
+      ...cur,
+      dockerHubUsername: username,
+      dockerHubTokenEnvVar: tokenEnvVar || 'DOCKER_HUB_TOKEN',
+      registryMirrorUrl: mirrorCheck.normalized,
+      httpProxy: httpCheck.normalized,
+      httpsProxy: httpsCheck.normalized,
+      noProxy,
+      maxConcurrentPulls: Math.max(
+        1,
+        Math.min(16, Math.round(Number(patch.maxConcurrentPulls ?? cur.maxConcurrentPulls) || 3))
+      ),
+      pullTimeoutSec: Math.max(
+        15,
+        Math.min(900, Math.round(Number(patch.pullTimeoutSec ?? cur.pullTimeoutSec) || 120))
+      ),
+    };
+    this.state.settings = annotateEnvStatus(this.state.settings);
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `docker-registry: updated registry token env (${this.state.settings.docker.dockerHubTokenEnvVar}) & proxy settings`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public addDockerRegistry(input: {
+    name: string;
+    url: string;
+    username?: string;
+    tokenEnvVar?: string;
+    isDefault?: boolean;
+    insecureSkipTls?: boolean;
+  }): { ok: boolean; registry?: DockerRegistryEntry; error?: string } {
+    const name = sanitizeSingleLine(String(input.name || ''), 64).trim();
+    if (name.length < 2) {
+      return { ok: false, error: 'Registry display name must be at least 2 characters.' };
+    }
+    const urlCheck = validateSafeExternalUrl(String(input.url || ''), { allowHttpLocal: true });
+    if (!urlCheck.ok) {
+      return { ok: false, error: `Registry URL: ${urlCheck.error}` };
+    }
+    const tokenEnvVar = String(input.tokenEnvVar || 'PRIVATE_REGISTRY_TOKEN').trim().toUpperCase();
+    if (!isValidEnvVarName(tokenEnvVar)) {
+      return {
+        ok: false,
+        error: 'Token env variable must use UPPER_SNAKE_CASE (e.g. PRIVATE_REGISTRY_TOKEN).',
+      };
+    }
+
+    if (input.isDefault) {
+      for (const r of this.state.settings.docker.registries) r.isDefault = false;
+    }
+
+    const entry: DockerRegistryEntry = {
+      id: `reg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      url: urlCheck.normalized,
+      username: sanitizeSingleLine(String(input.username || ''), 64).trim(),
+      tokenEnvVar,
+      isDefault: Boolean(input.isDefault),
+      insecureSkipTls: Boolean(input.insecureSkipTls),
+      enabled: true,
+    };
+
+    this.state.settings.docker.registries.push(entry);
+    this.state.settings = annotateEnvStatus(this.state.settings);
+    this.addLog('INFO', 'DAEMONS', `docker-registry: added registry "${name}" (${urlCheck.normalized})`);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, registry: entry };
+  }
+
+  public toggleDockerRegistry(id: string): { ok: boolean } {
+    const reg = this.state.settings.docker.registries.find((r) => r.id === id);
+    if (reg) {
+      reg.enabled = !reg.enabled;
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deleteDockerRegistry(id: string): { ok: boolean; error?: string } {
+    if (id === 'reg-dockerhub') {
+      return { ok: false, error: 'Built-in Docker Hub Official registry cannot be deleted (disable it instead).' };
+    }
+    this.state.settings.docker.registries = this.state.settings.docker.registries.filter(
+      (r) => r.id !== id
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public getDockerConfigPreview(): { config: string } {
+    return {
+      config: generateDockerRegistryConfig(this.state.settings.docker),
+    };
+  }
+
+  // ==================== MINIMAL K8S AUTOSCALE, RESOURCE LIMITS & HEALTH WATCHDOG ====================
+
+  public updateOrchestrationGlobal(patch: Partial<OrchestrationSettings>): {
+    ok: boolean;
+    error?: string;
+  } {
+    const cur = this.state.settings.orchestration;
+    const validStrategies = ['round-robin', 'least-conn', 'ip-hash'] as const;
+    const strategy = validStrategies.includes(
+      patch.loadBalanceStrategy as 'round-robin' | 'least-conn' | 'ip-hash'
+    )
+      ? (patch.loadBalanceStrategy as 'round-robin' | 'least-conn' | 'ip-hash')
+      : cur.loadBalanceStrategy;
+
+    this.state.settings.orchestration = {
+      ...cur,
+      watchdogEnabled:
+        typeof patch.watchdogEnabled === 'boolean' ? patch.watchdogEnabled : cur.watchdogEnabled,
+      defaultCheckIntervalSec: Math.max(
+        5,
+        Math.min(300, Math.round(Number(patch.defaultCheckIntervalSec ?? cur.defaultCheckIntervalSec) || 15))
+      ),
+      maxHostReplicasTotal: Math.max(
+        1,
+        Math.min(64, Math.round(Number(patch.maxHostReplicasTotal ?? cur.maxHostReplicasTotal) || 16))
+      ),
+      loadBalanceStrategy: strategy,
+    };
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `autoscale-watchdog: updated global controller (enabled=${this.state.settings.orchestration.watchdogEnabled}, lb=${strategy}, maxReplicas=${this.state.settings.orchestration.maxHostReplicasTotal})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  public saveOrchestrationPolicy(input: {
+    id?: string;
+    name: string;
+    targetType: 'jail' | 'domain';
+    targetId: string;
+    cpuLimitPct?: number;
+    cpuTriggerPct?: number;
+    ramLimitMb?: number;
+    ramTriggerPct?: number;
+    hddLimitGb?: number;
+    hddTriggerPct?: number;
+    onLimitReached?: LimitBreachAction;
+    minReplicas?: number;
+    maxReplicas?: number;
+    cooldownSec?: number;
+    scaleDownIdleMin?: number;
+    healthCheckEnabled?: boolean;
+    healthProtocol?: HealthCheckProtocol;
+    healthPath?: string;
+    healthPort?: number;
+    healthIntervalSec?: number;
+    healthTimeoutSec?: number;
+    failureThreshold?: number;
+    triggerMode?: HealthTriggerMode;
+    unhealthyStatusCodes?: number[] | string;
+    onUnhealthy?: HealthFailAction;
+  }): { ok: boolean; policy?: OrchestrationPolicy; error?: string } {
+    const name = sanitizeSingleLine(String(input.name || ''), 80).trim();
+    if (name.length < 2) {
+      return { ok: false, error: 'Policy name must be at least 2 characters.' };
+    }
+    const targetType: 'jail' | 'domain' = input.targetType === 'domain' ? 'domain' : 'jail';
+    const targetId = sanitizeSingleLine(String(input.targetId || ''), 64).trim();
+    if (!targetId) {
+      return { ok: false, error: 'Select a target container/jail or domain.' };
+    }
+
+    let targetLabel = targetId;
+    let targetJail: JailRecord | undefined;
+    if (targetType === 'jail') {
+      targetJail = this.state.jails.find(
+        (j) => String(j.jid) === targetId || j.name === targetId
+      );
+      if (!targetJail) {
+        return { ok: false, error: `Target jail "${targetId}" not found.` };
+      }
+      targetLabel = `${targetJail.name} (#${targetJail.jid})`;
+    } else {
+      const dom = this.state.domains.find((d) => d.id === targetId || d.domain === targetId);
+      if (!dom) {
+        return { ok: false, error: `Target domain "${targetId}" not found.` };
+      }
+      targetLabel = dom.domain;
+      targetJail = this.state.jails.find(
+        (j) => j.jid === dom.targetJailJid || j.name === dom.targetJailName
+      );
+    }
+
+    const healthPath = String(input.healthPath || '/healthz').trim();
+    if (!isValidHealthPath(healthPath)) {
+      return { ok: false, error: 'Health check path must start with "/" and contain no shell characters.' };
+    }
+    const healthPort = Math.round(Number(input.healthPort) || 8080);
+    if (!isValidPort(healthPort)) {
+      return { ok: false, error: 'Health check port must be between 1 and 65535.' };
+    }
+
+    const validLimitActions: LimitBreachAction[] = [
+      'spawn-replica',
+      'restart',
+      'kill-respawn',
+      'throttle-rctl',
+      'snapshot-stop',
+      'alert-only',
+    ];
+    const onLimitReached: LimitBreachAction = validLimitActions.includes(
+      input.onLimitReached as LimitBreachAction
+    )
+      ? (input.onLimitReached as LimitBreachAction)
+      : 'spawn-replica';
+
+    const validHealthActions: HealthFailAction[] = [
+      'spawn-replica',
+      'restart',
+      'kill',
+      'kill-respawn',
+      'rollback-snapshot',
+      'drain-proxy',
+      'alert-only',
+    ];
+    const onUnhealthy: HealthFailAction = validHealthActions.includes(
+      input.onUnhealthy as HealthFailAction
+    )
+      ? (input.onUnhealthy as HealthFailAction)
+      : 'spawn-replica';
+
+    const validProtos: HealthCheckProtocol[] = ['http', 'https', 'tcp', 'exec'];
+    const healthProtocol: HealthCheckProtocol = validProtos.includes(
+      input.healthProtocol as HealthCheckProtocol
+    )
+      ? (input.healthProtocol as HealthCheckProtocol)
+      : 'http';
+
+    const validTriggerModes: HealthTriggerMode[] = [
+      '500-only',
+      '5xx',
+      'non-2xx',
+      'timeout-only',
+    ];
+    const triggerMode: HealthTriggerMode = validTriggerModes.includes(
+      input.triggerMode as HealthTriggerMode
+    )
+      ? (input.triggerMode as HealthTriggerMode)
+      : '5xx';
+
+    const parsedCodes = Array.isArray(input.unhealthyStatusCodes)
+      ? input.unhealthyStatusCodes.map(Number).filter((c) => c >= 400 && c <= 599)
+      : String(input.unhealthyStatusCodes || '500,502,503,504')
+          .split(/[,\s]+/)
+          .map(Number)
+          .filter((c) => c >= 400 && c <= 599);
+
+    const cpuLimitPct = Math.max(25, Math.min(1600, Math.round(Number(input.cpuLimitPct) || 200)));
+    const ramLimitMb = Math.max(128, Math.min(65536, Math.round(Number(input.ramLimitMb) || 2048)));
+    const hddLimitGb = Math.max(1, Math.min(2000, Math.round(Number(input.hddLimitGb) || 25)));
+    const minReplicas = Math.max(1, Math.min(16, Math.round(Number(input.minReplicas) || 1)));
+    const maxReplicas = Math.max(
+      minReplicas,
+      Math.min(32, Math.round(Number(input.maxReplicas) || 4))
+    );
+
+    const policy: OrchestrationPolicy = {
+      id: input.id || `pol-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      enabled: true,
+      targetType,
+      targetId,
+      targetLabel,
+      cpuLimitPct,
+      cpuTriggerPct: Math.max(30, Math.min(100, Math.round(Number(input.cpuTriggerPct) || 80))),
+      ramLimitMb,
+      ramTriggerPct: Math.max(30, Math.min(100, Math.round(Number(input.ramTriggerPct) || 85))),
+      hddLimitGb,
+      hddTriggerPct: Math.max(30, Math.min(100, Math.round(Number(input.hddTriggerPct) || 90))),
+      onLimitReached,
+      minReplicas,
+      maxReplicas,
+      currentReplicas: minReplicas,
+      cooldownSec: Math.max(10, Math.min(3600, Math.round(Number(input.cooldownSec) || 60))),
+      scaleDownIdleMin: Math.max(1, Math.min(240, Math.round(Number(input.scaleDownIdleMin) || 15))),
+      healthCheckEnabled: input.healthCheckEnabled !== false,
+      healthProtocol,
+      healthPath,
+      healthPort,
+      healthIntervalSec: Math.max(5, Math.min(300, Math.round(Number(input.healthIntervalSec) || 15))),
+      healthTimeoutSec: Math.max(1, Math.min(30, Math.round(Number(input.healthTimeoutSec) || 4))),
+      failureThreshold: Math.max(1, Math.min(10, Math.round(Number(input.failureThreshold) || 2))),
+      triggerMode,
+      unhealthyStatusCodes: parsedCodes.length > 0 ? parsedCodes : [500, 502, 503, 504],
+      onUnhealthy,
+      consecutiveFailures: 0,
+      lastHealthStatus: 'Healthy',
+      lastHttpCode: 200,
+      lastCheckedAt: isoUtc(),
+      lastActionSummary: 'Policy armed & enforcing rctl/ZFS limits',
+    };
+
+    // Apply limits onto target jail & ZFS dataset immediately
+    if (targetJail) {
+      targetJail.cpuLimitPct = cpuLimitPct;
+      targetJail.memLimitMb = ramLimitMb;
+      targetJail.hddLimitGb = hddLimitGb;
+      const ds = this.state.datasets.find((d) => d.name === targetJail!.zfsDataset);
+      if (ds) ds.quotaGb = hddLimitGb;
+    }
+
+    const idx = this.state.settings.orchestration.policies.findIndex((p) => p.id === policy.id);
+    if (idx >= 0) {
+      this.state.settings.orchestration.policies[idx] = policy;
+    } else {
+      this.state.settings.orchestration.policies.unshift(policy);
+    }
+
+    this.addLog(
+      'INFO',
+      'DAEMONS',
+      `autoscale-watchdog: armed policy "${name}" on ${targetLabel} (CPU ${cpuLimitPct}%, RAM ${ramLimitMb}MB, HDD ${hddLimitGb}GB -> ${onLimitReached}; health ${triggerMode} -> ${onUnhealthy})`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, policy };
+  }
+
+  public toggleOrchestrationPolicy(id: string): { ok: boolean } {
+    const pol = this.state.settings.orchestration.policies.find((p) => p.id === id);
+    if (pol) {
+      pol.enabled = !pol.enabled;
+      this.materializeAllArtifacts();
+      this.persist();
+    }
+    return { ok: true };
+  }
+
+  public deleteOrchestrationPolicy(id: string): { ok: boolean } {
+    this.state.settings.orchestration.policies =
+      this.state.settings.orchestration.policies.filter((p) => p.id !== id);
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true };
+  }
+
+  private spawnReplicaForJail(src: JailRecord, policy: OrchestrationPolicy): JailRecord | null {
+    const totalReplicas = this.state.jails.filter((j) => Boolean(j.replicaOf)).length;
+    if (totalReplicas >= this.state.settings.orchestration.maxHostReplicasTotal) {
+      return null;
+    }
+    const existingReps = this.state.jails.filter((j) => j.replicaOf === src.name).length;
+    const baseName = `${src.name}-rep-${existingReps + 1}`;
+    const candidateName = this.state.jails.some((j) => j.name === baseName)
+      ? `${src.name}-rep-${Date.now().toString(36).slice(-3)}`
+      : baseName;
+
+    const created = this.createCustomJail({
+      name: candidateName,
+      originImage: src.originImage,
+      baseTemplate: src.baseTemplate,
+      bridgeIface: src.vnet[0]?.bridge,
+      cpuLimitPct: policy.cpuLimitPct,
+      memLimitMb: policy.ramLimitMb,
+      hddLimitGb: policy.hddLimitGb,
+      replicaOf: src.name,
+      cmd: src.cmd,
+      restartPolicy: src.restartPolicy,
+      readOnlyRoot: src.readOnlyRoot,
+      bindMode: 'vnet',
+    });
+    return created.ok && created.jail ? created.jail : null;
+  }
+
+  public runOrchestrationProbe(
+    policyId: string,
+    scenario:
+      | 'healthy-200'
+      | 'http-500'
+      | 'http-503'
+      | 'timeout'
+      | 'overload-cpu'
+      | 'overload-ram'
+      | 'overload-hdd'
+  ): { ok: boolean; event?: OrchestrationEvent; spawnedJail?: JailRecord; error?: string } {
+    const policy = this.state.settings.orchestration.policies.find((p) => p.id === policyId);
+    if (!policy) {
+      return { ok: false, error: 'Autoscale / health policy not found.' };
+    }
+
+    let targetJail: JailRecord | undefined;
+    if (policy.targetType === 'jail') {
+      targetJail = this.state.jails.find(
+        (j) => String(j.jid) === String(policy.targetId) || j.name === policy.targetId
+      );
+    } else {
+      const dom = this.state.domains.find(
+        (d) => d.id === policy.targetId || d.domain === policy.targetId
+      );
+      if (dom) {
+        targetJail = this.state.jails.find(
+          (j) => j.jid === dom.targetJailJid || j.name === dom.targetJailName
+        );
+      }
+    }
+
+    const now = isoUtc();
+    policy.lastCheckedAt = now;
+
+    let triggerDesc = '';
+    let chosenAction: LimitBreachAction | HealthFailAction | 'none' = 'none';
+    let spawnedJail: JailRecord | undefined;
+    let actionTaken = 'No remediation required';
+    let outcome: OrchestrationEvent['outcome'] = 'Recovered';
+
+    if (scenario === 'overload-cpu' || scenario === 'overload-ram' || scenario === 'overload-hdd') {
+      const sample = {
+        cpuPct:
+          scenario === 'overload-cpu'
+            ? Number(((policy.cpuLimitPct * Math.min(99, policy.cpuTriggerPct + 12)) / 100).toFixed(1))
+            : targetJail?.cpuPct || 12,
+        ramUsedMb:
+          scenario === 'overload-ram'
+            ? Math.round((policy.ramLimitMb * Math.min(99, policy.ramTriggerPct + 10)) / 100)
+            : targetJail?.memUsedMb || 256,
+        hddUsedGb:
+          scenario === 'overload-hdd'
+            ? Number(((policy.hddLimitGb * Math.min(99, policy.hddTriggerPct + 8)) / 100).toFixed(1))
+            : targetJail?.hddUsedGb || 2.1,
+      };
+      const evalRes = evaluateResourceLimits(policy, sample);
+      triggerDesc = evalRes.reasons.join('; ') || `Resource probe (${scenario})`;
+      chosenAction = evalRes.action;
+      policy.lastHealthStatus = 'Degraded';
+      if (targetJail) {
+        targetJail.cpuPct = sample.cpuPct;
+        targetJail.memUsedMb = sample.ramUsedMb;
+        targetJail.hddUsedGb = sample.hddUsedGb;
+        targetJail.healthStatus = 'Degraded';
+      }
+    } else {
+      // Health check probe
+      const sample =
+        scenario === 'healthy-200'
+          ? { httpCode: 200, latencyMs: 11 }
+          : scenario === 'http-500'
+            ? { httpCode: 500, latencyMs: 84 }
+            : scenario === 'http-503'
+              ? { httpCode: 503, latencyMs: 142 }
+              : { timedOut: true };
+
+      // For manual operator simulation of a failure, advance immediately to failureThreshold so remediation executes visibly
+      if (scenario !== 'healthy-200') {
+        policy.consecutiveFailures = Math.max(0, (policy.failureThreshold || 1) - 1);
+      }
+      const hRes = evaluateHealthProbe(policy, sample);
+      policy.consecutiveFailures = hRes.nextConsecutiveFailures;
+      policy.lastHttpCode = sample.timedOut ? 0 : sample.httpCode ?? 200;
+      triggerDesc = hRes.reason;
+
+      if (hRes.healthy) {
+        policy.lastHealthStatus = 'Healthy';
+        if (targetJail) targetJail.healthStatus = 'Healthy';
+        chosenAction = 'none';
+        actionTaken = `Verified healthy (${policy.currentReplicas}/${policy.maxReplicas} replicas)`;
+        outcome = 'Recovered';
+      } else {
+        policy.lastHealthStatus = 'Unhealthy';
+        if (targetJail) targetJail.healthStatus = 'Unhealthy';
+        chosenAction = hRes.shouldAct ? hRes.action : 'alert-only';
+      }
+    }
+
+    // Execute real backend remediation action
+    if (chosenAction !== 'none') {
+      if (chosenAction === 'spawn-replica') {
+        if (targetJail && policy.currentReplicas < policy.maxReplicas) {
+          const rep = this.spawnReplicaForJail(targetJail, policy);
+          if (rep) {
+            spawnedJail = rep;
+            policy.currentReplicas += 1;
+            policy.lastHealthStatus = 'Healthy';
+            policy.consecutiveFailures = 0;
+            actionTaken = `Spawned new VNET replica jail "${rep.name}" (#${rep.jid} @ ${rep.vnet[0]?.ip}) — replicas ${policy.currentReplicas}/${policy.maxReplicas}`;
+            outcome = 'Scaled';
+          } else {
+            actionTaken = `Host replica cap (${this.state.settings.orchestration.maxHostReplicasTotal}) reached; sent alert`;
+            outcome = 'Alerted';
+          }
+        } else {
+          actionTaken = `Max replicas (${policy.maxReplicas}) reached; sent operator alert`;
+          outcome = 'Alerted';
+        }
+      } else if (chosenAction === 'restart' && targetJail) {
+        this.performJailAction(targetJail.jid, 'restart');
+        targetJail.healthStatus = 'Healthy';
+        policy.lastHealthStatus = 'Healthy';
+        policy.consecutiveFailures = 0;
+        actionTaken = `Restarted jail "${targetJail.name}" (#${targetJail.jid}) via rc.d supervisor`;
+        outcome = 'Recovered';
+      } else if (chosenAction === 'kill' && targetJail) {
+        this.performJailAction(targetJail.jid, 'kill');
+        targetJail.healthStatus = 'Unhealthy';
+        actionTaken = `Killed failing jail "${targetJail.name}" (#${targetJail.jid}) immediately`;
+        outcome = 'Killed';
+      } else if (chosenAction === 'kill-respawn' && targetJail) {
+        this.performJailAction(targetJail.jid, 'kill');
+        const rep = this.spawnReplicaForJail(targetJail, policy);
+        if (rep) {
+          spawnedJail = rep;
+          policy.lastHealthStatus = 'Healthy';
+          policy.consecutiveFailures = 0;
+          actionTaken = `Killed "${targetJail.name}" and spawned clean replacement jail "${rep.name}" (#${rep.jid})`;
+          outcome = 'Scaled';
+        } else {
+          actionTaken = `Killed "${targetJail.name}" (replica cap reached)`;
+          outcome = 'Killed';
+        }
+      } else if (chosenAction === 'rollback-snapshot' && targetJail) {
+        const latestSnap = targetJail.snapshots[0];
+        if (latestSnap) {
+          this.rollbackJailSnapshot(targetJail.jid, latestSnap.name);
+          this.performJailAction(targetJail.jid, 'restart');
+          targetJail.healthStatus = 'Healthy';
+          policy.lastHealthStatus = 'Healthy';
+          policy.consecutiveFailures = 0;
+          actionTaken = `Rolled back ZFS snapshot ${latestSnap.name} and restarted "${targetJail.name}"`;
+          outcome = 'Recovered';
+        } else {
+          this.performJailAction(targetJail.jid, 'restart');
+          actionTaken = `No snapshot available; restarted "${targetJail.name}"`;
+          outcome = 'Recovered';
+        }
+      } else if (chosenAction === 'throttle-rctl' && targetJail) {
+        const reduced = Math.max(50, Math.round(targetJail.cpuLimitPct * 0.75));
+        targetJail.cpuLimitPct = reduced;
+        targetJail.cpuPct = Math.min(targetJail.cpuPct, reduced * 0.7);
+        actionTaken = `Applied rctl pcpu throttle on "${targetJail.name}" -> ${reduced}% cap`;
+        outcome = 'Recovered';
+      } else if (chosenAction === 'snapshot-stop' && targetJail) {
+        this.snapshotJail(targetJail.jid);
+        this.performJailAction(targetJail.jid, 'stop');
+        actionTaken = `Captured forensic ZFS snapshot and stopped "${targetJail.name}"`;
+        outcome = 'Killed';
+      } else if (chosenAction === 'drain-proxy') {
+        actionTaken = `Drained ${policy.targetLabel} from ${this.state.settings.activeProxyEngine} upstream pool`;
+        outcome = 'Alerted';
+      } else {
+        actionTaken = `Recorded alert for ${policy.targetLabel} (email/Telegram notified)`;
+        outcome = 'Alerted';
+      }
+    }
+
+    policy.lastActionSummary = actionTaken;
+    const evt: OrchestrationEvent = {
+      id: `evt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: now,
+      policyId: policy.id,
+      policyName: policy.name,
+      trigger: triggerDesc,
+      actionTaken,
+      outcome,
+    };
+
+    this.state.settings.orchestration.events.unshift(evt);
+    if (this.state.settings.orchestration.events.length > 40) {
+      this.state.settings.orchestration.events.length = 40;
+    }
+
+    this.addLog(
+      outcome === 'Killed' || outcome === 'Alerted' ? 'NOTICE' : 'INFO',
+      'JAILS',
+      `autoscale-watchdog [${policy.name}]: ${triggerDesc} -> ${actionTaken}`
+    );
+    this.materializeAllArtifacts();
+    this.persist();
+    return { ok: true, event: evt, spawnedJail };
+  }
+
+  public getWatchdogScriptPreview(): { script: string } {
+    return {
+      script: generateOrchestratorWatchdogScript(
+        this.state.settings.orchestration,
+        this.state.jails,
+        this.state.domains,
+        this.state.settings.activeProxyEngine
+      ),
+    };
   }
 }

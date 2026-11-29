@@ -1,16 +1,45 @@
-import type { HostSettings, LogRotationSettings, SettingsTabId } from '../types/freebsd';
+import type {
+  HostSettings,
+  LogRotationSettings,
+  ReverseProxyEngine,
+  SettingsTabId,
+} from '../types/freebsd';
 import type { ClientUIState } from './state';
 import { escapeHtml, icon } from './dom';
 
 const SETTINGS_TABS: { id: SettingsTabId; label: string }[] = [
   { id: 'general', label: 'General' },
   { id: 'services', label: 'Web, Proxy & BSD' },
+  { id: 'ssl', label: "SSL & Let's Encrypt" },
+  { id: 'docker', label: 'Docker & Registry' },
+  { id: 'autoscale', label: 'Autoscale & Health' },
   { id: 'ai', label: 'AI & Multi-Model' },
   { id: 'alerts', label: 'Email & Telegram' },
   { id: 'logs', label: 'Log Rotation' },
   { id: 'access', label: 'Users & Policies' },
   { id: 'repos', label: 'Pkg & Apk Repos' },
   { id: 'backups', label: 'Backups & Remote' },
+];
+
+const SSL_ENGINE_TABS: { id: ReverseProxyEngine; label: string }[] = [
+  { id: 'nginx', label: 'Nginx' },
+  { id: 'caddy', label: 'Caddy' },
+  { id: 'apache24', label: 'Apache 2.4' },
+  { id: 'haproxy', label: 'HAProxy' },
+  { id: 'traefik', label: 'Traefik' },
+  { id: 'varnish7', label: 'Varnish 7 + Hitch' },
+  { id: 'h2o', label: 'H2O' },
+];
+
+const SSL_DNS_OPTIONS: { id: string; label: string; envVar: string }[] = [
+  { id: 'cloudflare', label: 'Cloudflare (Proxy / Tunnel / DNS)', envVar: 'CF_API_TOKEN' },
+  { id: 'route53', label: 'AWS Route53', envVar: 'AWS_ACCESS_KEY_ID' },
+  { id: 'digitalocean', label: 'DigitalOcean DNS', envVar: 'DO_API_KEY' },
+  { id: 'hetzner', label: 'Hetzner DNS', envVar: 'HETZNER_DNS_TOKEN' },
+  { id: 'gandi', label: 'Gandi LiveDNS', envVar: 'GANDI_LIVEDNS_KEY' },
+  { id: 'porkbun', label: 'Porkbun DNS', envVar: 'PORKBUN_API_KEY' },
+  { id: 'duckdns', label: 'DuckDNS', envVar: 'DUCKDNS_TOKEN' },
+  { id: 'custom-acme-dns', label: 'Custom acme.sh DNS Hook', envVar: 'ACME_DNS_API_TOKEN' },
 ];
 
 function previewNewsyslogSnippet(cfg: LogRotationSettings): string {
@@ -107,6 +136,10 @@ function renderGeneralTab(s: HostSettings): string {
           <div class="py-2.5 flex items-center justify-between gap-2">
             <span class="text-[#ac8889]">Reverse Proxy</span>
             <span class="font-mono text-[#89ceff]">${escapeHtml(s.activeProxyEngine)}</span>
+          </div>
+          <div class="py-2.5 flex items-center justify-between gap-2">
+            <span class="text-[#ac8889]">Let's Encrypt Certs</span>
+            <span class="font-mono text-[#4edea3] tabular-nums">${s.ssl?.certificates?.length || 0} managed</span>
           </div>
           <div class="py-2.5 flex items-center justify-between gap-2">
             <span class="text-[#ac8889]">BSD Packages Installed</span>
@@ -330,6 +363,350 @@ function renderServicesTab(ui: ClientUIState, s: HostSettings): string {
           }
         </section>
       </div>
+    </div>
+  `;
+}
+
+function renderSslTab(ui: ClientUIState, s: HostSettings): string {
+  const ssl = s.ssl;
+  const certs = ssl?.certificates || [];
+  const challengeMode = ui.sslFormChallengeMode || 'behind-cloud-dns01';
+  const isDns01 = challengeMode === 'behind-cloud-dns01';
+  const previewEngine = ui.sslPreviewEngine || s.activeProxyEngine;
+  const previewMode = ui.sslPreviewMode || 'engine-config';
+  const previewText =
+    previewMode === 'acme-script'
+      ? ui.sslPreviewScript || '# Loading acme-ssl.sh...'
+      : ui.sslPreviewConfig || `# Loading ${previewEngine} TLS config...`;
+
+  return `
+    <div class="space-y-6">
+      <!-- Top Action & Guide Strip -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+        <div class="min-w-0">
+          <h2 class="text-sm font-semibold text-[#dfe2ee]">Unified Let's Encrypt &amp; ACME SSL Manager (All 7 FreeBSD Engines)</h2>
+          <p class="text-xs text-[#e5bdbe] mt-0.5">
+            Request certificates directly (<span class="font-mono text-[#89ceff]">HTTP-01</span> / <span class="font-mono text-[#89ceff]">TLS-ALPN-01</span>) or behind Cloudflare, CDNs &amp; Tunnels (<span class="font-mono text-[#4edea3]">DNS-01</span> with wildcard <span class="font-mono">*.domain</span> support).
+          </p>
+        </div>
+        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+          <button type="button" data-action="open-ssl-guide" class="px-3.5 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer">
+            ${icon('filetext', 'w-3.5 h-3.5 text-[#89ceff]')} Open SSL_PROXY_GUIDE.md
+          </button>
+          <button type="button" data-action="download-ssl-guide" class="px-3.5 py-2 rounded-md bg-[#0a0e16] border border-[#5c3f40] hover:bg-[#1c2028] text-[#e5bdbe] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer">
+            ${icon('download', 'w-3.5 h-3.5 text-[#4edea3]')} Download Guide (.md)
+          </button>
+        </div>
+      </section>
+
+      <!-- Request Certificate + Global ACME & Behind-Cloud Settings -->
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <!-- NPM-Style Certificate Issuer -->
+        <section class="xl:col-span-7 bg-[#181c24] border border-[#5c3f40] rounded-lg p-6 h-fit">
+          <div class="flex items-start justify-between gap-3 mb-4">
+            <div>
+              <h3 class="text-sm font-semibold text-[#dfe2ee]">Request Let's Encrypt Certificate</h3>
+              <p class="text-xs text-[#e5bdbe] mt-0.5">Issue &amp; deploy directly to the active proxy engine or target a specific FreeBSD proxy engine.</p>
+            </div>
+            <span class="font-mono text-[11px] text-[#89ceff] whitespace-nowrap shrink-0">Active: ${escapeHtml(s.activeProxyEngine)}</span>
+          </div>
+
+          <form data-form="settings-ssl-issue" class="space-y-4 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Primary Domain or Wildcard *</span>
+                <input required name="primaryDomain" placeholder="${isDns01 ? '*.app.example.com' : 'portal.example.com'}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Additional SAN Domains (optional)</span>
+                <input name="sans" placeholder="example.com, www.example.com" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">ACME Challenge &amp; Network Mode</span>
+                <select name="challengeMode" data-select="ssl-challenge-mode" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="behind-cloud-dns01" ${challengeMode === 'behind-cloud-dns01' ? 'selected' : ''}>Behind Cloud / CDN (DNS-01 · Wildcards OK)</option>
+                  <option value="direct-http01" ${challengeMode === 'direct-http01' ? 'selected' : ''}>Direct Public IP (HTTP-01 · Port 80)</option>
+                  <option value="direct-tls-alpn01" ${challengeMode === 'direct-tls-alpn01' ? 'selected' : ''}>Direct Public IP (TLS-ALPN-01 · Port 443)</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Target Reverse Proxy Engine</span>
+                <select name="proxyEngine" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="active">Follow Active Engine (${escapeHtml(s.activeProxyEngine)})</option>
+                  ${SSL_ENGINE_TABS.map(
+                    (eng) => `<option value="${eng.id}">${escapeHtml(eng.label)} (${eng.id})</option>`
+                  ).join('')}
+                </select>
+              </label>
+            </div>
+
+            ${
+              isDns01
+                ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5 p-3.5 rounded-md bg-[#0a0e16] border border-[#5c3f40]">
+                    <label class="block">
+                      <span class="block text-[#e5bdbe] mb-1">DNS-01 Provider (Behind Cloud / CDN)</span>
+                      <select name="dnsProvider" class="w-full bg-[#181c24] border border-[#5c3f40] rounded px-3 py-2 font-mono text-[#89ceff]">
+                        ${SSL_DNS_OPTIONS.map(
+                          (p) =>
+                            `<option value="${p.id}" ${ssl.defaultDnsProvider === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`
+                        ).join('')}
+                      </select>
+                    </label>
+                    <label class="block">
+                      <span class="block text-[#e5bdbe] mb-1">DNS API Token Server Env Var</span>
+                      <input name="dnsApiEnvVar" value="${escapeHtml(ssl.defaultDnsEnvVar)}" placeholder="CF_API_TOKEN" class="w-full bg-[#181c24] border border-[#5c3f40] rounded px-3 py-2 font-mono text-[#dfe2ee]" />
+                      <span class="block text-[11px] text-[#ac8889] mt-1">Stored only in server Secrets / .env — never sent from browser.</span>
+                    </label>
+                  </div>`
+                : `<div class="p-3 rounded-md bg-[#0a0e16] border border-[#5c3f40] text-[11px] text-[#e5bdbe]">
+                    Direct challenge validates <span class="font-mono text-[#89ceff]">/.well-known/acme-challenge/</span> or TLS-ALPN on this FreeBSD host. Switch to <span class="font-mono text-[#4edea3]">Behind Cloud (DNS-01)</span> for Cloudflare Orange Cloud, Tunnels, or wildcard certs.
+                  </div>`
+            }
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" name="forceHttps" checked class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Force HTTPS</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" name="hstsEnabled" checked class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">HSTS Header</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" name="http2Enabled" checked class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">HTTP/2 ALPN</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input type="checkbox" name="autoRenew" checked class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Auto-Renew</span>
+              </label>
+            </div>
+
+            <div class="pt-3 border-t border-[#5c3f40]/55 flex items-center justify-between gap-3">
+              <span class="font-mono text-[11px] text-[#ac8889]">CA: ${escapeHtml(ssl.caProvider)} · Key: ${escapeHtml(ssl.keyType)}</span>
+              <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium whitespace-nowrap cursor-pointer">Issue &amp; Deploy Certificate</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Global ACME & Behind-the-Cloud Real-IP Defaults -->
+        <section class="xl:col-span-5 bg-[#181c24] border border-[#5c3f40] rounded-lg p-6 h-fit">
+          <div class="flex items-start justify-between gap-2 mb-4">
+            <div>
+              <h3 class="text-sm font-semibold text-[#dfe2ee]">ACME &amp; Behind-Cloud Defaults</h3>
+              <p class="text-xs text-[#e5bdbe] mt-0.5">CA environment, renewal window, and upstream proxy real-IP headers.</p>
+            </div>
+            <span class="font-mono text-[11px] whitespace-nowrap shrink-0 ${ssl.defaultDnsEnvConfigured ? 'text-[#4edea3]' : 'text-[#fbbf24]'}">${ssl.defaultDnsEnvConfigured ? 'DNS Env Ready' : `Set ${escapeHtml(ssl.defaultDnsEnvVar)}`}</span>
+          </div>
+
+          <form data-form="settings-ssl-global" class="space-y-3.5 text-xs">
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">ACME Account Email *</span>
+              <input required type="email" name="acmeEmail" value="${escapeHtml(ssl.acmeEmail)}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+            </label>
+
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Certificate Authority</span>
+                <select name="caProvider" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]">
+                  <option value="letsencrypt-prod" ${ssl.caProvider === 'letsencrypt-prod' ? 'selected' : ''}>Let's Encrypt Prod</option>
+                  <option value="letsencrypt-staging" ${ssl.caProvider === 'letsencrypt-staging' ? 'selected' : ''}>Let's Encrypt Staging</option>
+                  <option value="zerossl" ${ssl.caProvider === 'zerossl' ? 'selected' : ''}>ZeroSSL ACME</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Key Algorithm</span>
+                <select name="keyType" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]">
+                  <option value="ec-256" ${ssl.keyType === 'ec-256' ? 'selected' : ''}>ECDSA P-256</option>
+                  <option value="ec-384" ${ssl.keyType === 'ec-384' ? 'selected' : ''}>ECDSA P-384</option>
+                  <option value="rsa-2048" ${ssl.keyType === 'rsa-2048' ? 'selected' : ''}>RSA 2048</option>
+                  <option value="rsa-4096" ${ssl.keyType === 'rsa-4096' ? 'selected' : ''}>RSA 4096</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Renew Before (Days)</span>
+                <input type="number" name="renewBeforeDays" value="${ssl.renewBeforeDays}" min="7" max="85" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono tabular-nums text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Behind-Cloud Real-IP Header</span>
+                <select name="realIpHeader" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]">
+                  <option value="CF-Connecting-IP" ${ssl.realIpHeader === 'CF-Connecting-IP' ? 'selected' : ''}>CF-Connecting-IP</option>
+                  <option value="X-Forwarded-For" ${ssl.realIpHeader === 'X-Forwarded-For' ? 'selected' : ''}>X-Forwarded-For</option>
+                  <option value="X-Real-IP" ${ssl.realIpHeader === 'X-Real-IP' ? 'selected' : ''}>X-Real-IP</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Default DNS-01 Provider</span>
+                <select name="defaultDnsProvider" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]">
+                  ${SSL_DNS_OPTIONS.map(
+                    (p) =>
+                      `<option value="${p.id}" ${ssl.defaultDnsProvider === p.id ? 'selected' : ''}>${escapeHtml(p.label.split(' ')[0])}</option>`
+                  ).join('')}
+                </select>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Default DNS Env Var</span>
+                <input name="defaultDnsEnvVar" value="${escapeHtml(ssl.defaultDnsEnvVar)}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">Trusted Upstream Proxy CIDRs</span>
+              <input name="trustedProxyCidrs" value="${escapeHtml(ssl.trustedProxyCidrs)}" placeholder="173.245.48.0/20, 104.16.0.0/13" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+            </label>
+
+            <div class="space-y-2 pt-0.5">
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" name="behindCloudDefault" ${ssl.behindCloudDefault ? 'checked' : ''} class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Enable Behind-Cloud / CDN Real-IP restoration globally</span>
+              </label>
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" name="trustCloudflareIps" ${ssl.trustCloudflareIps ? 'checked' : ''} class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Include official Cloudflare edge IPv4 ranges</span>
+              </label>
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" name="proxyProtocolV2" ${ssl.proxyProtocolV2 ? 'checked' : ''} class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Enable PROXY Protocol v2 (upstream TCP LB / Spectrum)</span>
+              </label>
+              <label class="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" name="autoRenewEnabled" ${ssl.autoRenewEnabled ? 'checked' : ''} class="accent-[#e11d48]" />
+                <span class="text-[#dfe2ee]">Run daily FreeBSD acme.sh renewal cron</span>
+              </label>
+            </div>
+
+            <div class="pt-3 border-t border-[#5c3f40]/55 flex justify-end">
+              <button type="submit" class="px-4 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] font-medium cursor-pointer">Save Global ACME Defaults</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <!-- Managed Certificates Inventory Table -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-6 py-3.5 bg-[#1c2028] border-b border-[#5c3f40]/55 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 class="text-sm font-semibold text-[#dfe2ee]">Managed SSL Certificates (${certs.length})</h3>
+            <p class="text-xs text-[#e5bdbe] mt-0.5">Deployed under <code class="font-mono text-[#89ceff]">/usr/local/etc/ssl/acme/&lt;domain&gt;/</code> with automated engine reload hooks.</p>
+          </div>
+          <span class="font-mono text-[11px] text-[#4edea3]">Materialized to acme-ssl.sh &amp; ssl-${escapeHtml(s.activeProxyEngine)}.conf</span>
+        </div>
+
+        ${
+          certs.length === 0
+            ? '<div class="p-8 text-center text-xs text-[#ac8889]">No SSL certificates configured yet. Request one above using Direct HTTP-01 or Behind-Cloud DNS-01.</div>'
+            : `<div class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-[#0a0e16]/70 border-b border-[#5c3f40]/55 text-[#ac8889]">
+                    <tr>
+                      <th class="px-6 py-3 font-medium">Domain &amp; SANs</th>
+                      <th class="px-4 py-3 font-medium">Validation &amp; Exposure</th>
+                      <th class="px-4 py-3 font-medium">Engine &amp; Reload Hook</th>
+                      <th class="px-4 py-3 font-medium">Status &amp; Expiry</th>
+                      <th class="px-6 py-3 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[#5c3f40]/40">
+                    ${certs
+                      .map((c) => {
+                        const modeLabel =
+                          c.challengeMode === 'behind-cloud-dns01'
+                            ? `Behind Cloud · DNS-01 (${c.dnsProvider || 'cloudflare'})`
+                            : c.challengeMode === 'direct-tls-alpn01'
+                              ? 'Direct · TLS-ALPN-01 (:443)'
+                              : 'Direct · HTTP-01 (:80)';
+                        const engineLabel =
+                          c.proxyEngine === 'active'
+                            ? `active (${s.activeProxyEngine})`
+                            : c.proxyEngine;
+                        return `
+                          <tr class="hover:bg-[#1c2028]/60">
+                            <td class="px-6 py-3.5">
+                              <div class="font-mono font-medium text-[#dfe2ee]">${escapeHtml(c.primaryDomain)}${c.wildcard ? ' <span class="text-[#4edea3] font-normal">· wildcard</span>' : ''}</div>
+                              ${
+                                c.sans && c.sans.length > 0
+                                  ? `<div class="font-mono text-[11px] text-[#ac8889] mt-0.5">SAN: ${escapeHtml(c.sans.join(', '))}</div>`
+                                  : ''
+                              }
+                              <div class="font-mono text-[11px] text-[#ac8889] mt-0.5">${escapeHtml(c.keyType)} · ${c.forceHttps ? 'HTTPS redirect' : 'Dual HTTP/HTTPS'}${c.hstsEnabled ? ' · HSTS' : ''}</div>
+                            </td>
+                            <td class="px-4 py-3.5">
+                              <div class="font-mono text-[11px] ${c.challengeMode === 'behind-cloud-dns01' ? 'text-[#4edea3]' : 'text-[#89ceff]'}">${escapeHtml(modeLabel)}</div>
+                              ${
+                                c.challengeMode === 'behind-cloud-dns01' && c.dnsApiEnvVar
+                                  ? `<div class="font-mono text-[11px] mt-0.5 ${c.dnsEnvConfigured ? 'text-[#4edea3]' : 'text-[#fbbf24]'}">env: ${escapeHtml(c.dnsApiEnvVar)} (${c.dnsEnvConfigured ? 'Ready' : 'Not set'})</div>`
+                                  : `<div class="font-mono text-[11px] text-[#ac8889] mt-0.5">Webroot / direct socket</div>`
+                              }
+                            </td>
+                            <td class="px-4 py-3.5">
+                              <div class="font-mono text-[#89ceff]">${escapeHtml(engineLabel)}</div>
+                              <div class="font-mono text-[11px] text-[#ac8889] mt-0.5 max-w-[260px] truncate" title="${escapeHtml(c.lastDeployHook)}">${escapeHtml(c.lastDeployHook)}</div>
+                            </td>
+                            <td class="px-4 py-3.5 whitespace-nowrap">
+                              <div class="font-mono ${c.status === 'Active' ? 'text-[#4edea3]' : 'text-[#fbbf24]'}">${escapeHtml(c.status)}</div>
+                              <div class="font-mono text-[11px] text-[#ac8889] tabular-nums mt-0.5">Exp: ${escapeHtml(c.expiresAt.slice(0, 10))}</div>
+                            </td>
+                            <td class="px-6 py-3.5 text-right whitespace-nowrap space-x-1.5">
+                              <button type="button" data-action="settings-ssl-renew" data-id="${escapeHtml(c.id)}" class="px-2.5 py-1 rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] cursor-pointer">Renew</button>
+                              <button type="button" data-action="settings-ssl-toggle-autorenew" data-id="${escapeHtml(c.id)}" class="px-2.5 py-1 rounded bg-[#262a33] hover:bg-[#31353e] ${c.autoRenew ? 'text-[#4edea3]' : 'text-[#ac8889]'} cursor-pointer">${c.autoRenew ? 'Auto: ON' : 'Auto: OFF'}</button>
+                              <button type="button" data-action="settings-ssl-delete" data-id="${escapeHtml(c.id)}" class="px-2.5 py-1 rounded bg-[#262a33] hover:bg-[#93000a] text-[#ffb3b6] cursor-pointer">Remove</button>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`
+        }
+      </section>
+
+      <!-- Multi-Engine FreeBSD TLS Config & acme.sh Script Preview -->
+      <section class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-5 py-3 bg-[#1c2028] border-b border-[#5c3f40]/55 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-1 overflow-x-auto">
+            ${SSL_ENGINE_TABS.map(
+              (eng) => `
+                <button
+                  type="button"
+                  data-action="settings-ssl-preview-engine"
+                  data-engine="${eng.id}"
+                  class="px-2.5 py-1.5 rounded text-xs font-mono whitespace-nowrap shrink-0 cursor-pointer ${
+                    previewEngine === eng.id && previewMode === 'engine-config'
+                      ? 'bg-[#262a33] text-[#89ceff] font-medium'
+                      : 'text-[#e5bdbe] hover:text-[#dfe2ee]'
+                  }"
+                >
+                  ${escapeHtml(eng.label)}
+                </button>`
+            ).join('')}
+            <button
+              type="button"
+              data-action="settings-ssl-preview-mode"
+              data-mode="acme-script"
+              class="px-2.5 py-1.5 rounded text-xs font-mono whitespace-nowrap shrink-0 cursor-pointer ${
+                previewMode === 'acme-script'
+                  ? 'bg-[#262a33] text-[#4edea3] font-medium'
+                  : 'text-[#e5bdbe] hover:text-[#dfe2ee]'
+              }"
+            >
+              acme-ssl.sh
+            </button>
+          </div>
+          <button type="button" data-action="copy-text" data-copy="${escapeHtml(previewText)}" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 shrink-0 cursor-pointer">
+            ${icon('copy', 'w-3 h-3')} Copy
+          </button>
+        </div>
+        <pre class="p-4 font-mono text-[11px] ${previewMode === 'acme-script' ? 'text-[#4edea3]' : 'text-[#dfe2ee]'} leading-relaxed overflow-x-auto max-h-[380px] whitespace-pre">${escapeHtml(ui.sslPreviewLoading ? 'Generating FreeBSD TLS preview...' : previewText)}</pre>
+      </section>
     </div>
   `;
 }
@@ -1280,6 +1657,486 @@ function renderBackupsTab(s: HostSettings): string {
   `;
 }
 
+function renderDockerTab(ui: ClientUIState, s: HostSettings): string {
+  const d = s.docker;
+  const previewText =
+    ui.dockerConfigPreviewText || '# Click Refresh Preview or save settings to view docker-registry.conf';
+
+  return `
+    <div class="space-y-6">
+      <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <!-- Docker Hub Token & Pull Proxy Form -->
+        <section class="xl:col-span-2 bg-[#181c24] border border-[#5c3f40] rounded-lg p-6">
+          <div class="flex flex-wrap items-start justify-between gap-3 mb-5">
+            <div>
+              <h2 class="text-sm font-semibold text-[#dfe2ee]">Docker Hub Access Token &amp; Registry Pull Proxy</h2>
+              <p class="text-xs text-[#e5bdbe] mt-1">Authenticate Docker Hub pulls using a server-side environment variable and route OCI downloads through an HTTP/HTTPS proxy or registry mirror.</p>
+            </div>
+            <span class="font-mono text-xs ${d.dockerHubTokenConfigured ? 'text-[#4edea3]' : 'text-[#fbbf24]'}">
+              ${d.dockerHubTokenConfigured ? `Env Ready (${escapeHtml(d.dockerHubTokenEnvVar)})` : `Set ${escapeHtml(d.dockerHubTokenEnvVar)} in server .env`}
+            </span>
+          </div>
+
+          <form data-form="settings-update-docker" class="space-y-4 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Docker Hub Username</span>
+                <input name="dockerHubUsername" value="${escapeHtml(d.dockerHubUsername)}" placeholder="e.g. myorg-ops" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Docker Hub Token Env Var *</span>
+                <input required name="dockerHubTokenEnvVar" value="${escapeHtml(d.dockerHubTokenEnvVar)}" placeholder="DOCKER_HUB_TOKEN" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]" />
+                <span class="block text-[11px] text-[#ac8889] mt-1">Secret PAT stays strictly in host <code class="font-mono text-[#89ceff]">.env</code> — never stored in browser or state.json.</span>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Registry Pull-Through Mirror URL (optional)</span>
+                <input name="registryMirrorUrl" value="${escapeHtml(d.registryMirrorUrl)}" placeholder="https://mirror.gcr.io or http://10.0.0.5:5000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">NO_PROXY Bypass List</span>
+                <input name="noProxy" value="${escapeHtml(d.noProxy)}" placeholder="localhost,127.0.0.1,10.240.0.0/16" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">HTTP_PROXY (optional)</span>
+                <input name="httpProxy" value="${escapeHtml(d.httpProxy)}" placeholder="http://127.0.0.1:3128" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">HTTPS_PROXY (optional)</span>
+                <input name="httpsProxy" value="${escapeHtml(d.httpsProxy)}" placeholder="http://127.0.0.1:3128" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Max Concurrent Image Pulls</span>
+                <input type="number" name="maxConcurrentPulls" value="${d.maxConcurrentPulls}" min="1" max="16" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Pull Timeout (seconds)</span>
+                <input type="number" name="pullTimeoutSec" value="${d.pullTimeoutSec}" min="15" max="900" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <div class="pt-3 border-t border-[#5c3f40]/55 flex justify-end">
+              <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium cursor-pointer">Save Docker &amp; Proxy Settings</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Add Custom Registry -->
+        <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-6">
+          <h2 class="text-sm font-semibold text-[#dfe2ee] mb-1">Add Private / OCI Registry</h2>
+          <p class="text-xs text-[#e5bdbe] mb-4">Add GHCR, Harbor, Quay, GitLab, or LAN OCI registries for authenticated image pulls.</p>
+
+          <form data-form="settings-add-docker-registry" class="space-y-3.5 text-xs">
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">Registry Name *</span>
+              <input required name="name" placeholder="e.g. Harbor Private LAN" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+            </label>
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">Registry URL *</span>
+              <input required name="url" placeholder="https://registry.example.com" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+            </label>
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Username</span>
+                <input name="username" placeholder="robot$ci" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Token Env Var *</span>
+                <input required name="tokenEnvVar" value="PRIVATE_REGISTRY_TOKEN" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+            <div class="space-y-2 pt-1">
+              <label class="flex items-center gap-2 cursor-pointer text-[#dfe2ee]">
+                <input type="checkbox" name="isDefault" class="accent-[#e11d48]" />
+                <span>Set as default pull registry</span>
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer text-[#dfe2ee]">
+                <input type="checkbox" name="insecureSkipTls" class="accent-[#e11d48]" />
+                <span>Allow self-signed TLS (LAN registry only)</span>
+              </label>
+            </div>
+            <button type="submit" class="w-full px-4 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] border border-[#5c3f40] text-[#dfe2ee] font-medium cursor-pointer">Add Container Registry</button>
+          </form>
+        </section>
+      </div>
+
+      <!-- Configured Registries Table -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-6 py-4 bg-[#1c2028] border-b border-[#5c3f40]/55 flex items-center justify-between">
+          <div>
+            <h2 class="text-sm font-semibold text-[#dfe2ee]">Configured OCI / Docker Registries</h2>
+            <p class="text-xs text-[#e5bdbe] mt-0.5">Materialized into <code class="font-mono text-[#89ceff]">/usr/local/etc/daemondeck/docker-registry.conf</code> for skopeo / podman logins.</p>
+          </div>
+          <span class="font-mono text-xs text-[#ac8889]">${d.registries.length} registries</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="border-b border-[#5c3f40]/55 text-[#ac8889]">
+                <th class="px-6 py-3">Registry</th>
+                <th class="px-4 py-3">Endpoint URL</th>
+                <th class="px-4 py-3">Token Env Var</th>
+                <th class="px-4 py-3">Status</th>
+                <th class="px-6 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[#5c3f40]/45">
+              ${d.registries
+                .map(
+                  (r) => `
+                <tr class="hover:bg-[#1c2028]/60">
+                  <td class="px-6 py-3 font-medium text-[#dfe2ee]">
+                    ${escapeHtml(r.name)} ${r.isDefault ? '<span class="font-mono text-[11px] text-[#89ceff]">(Default)</span>' : ''}
+                  </td>
+                  <td class="px-4 py-3 font-mono text-[#89ceff]">${escapeHtml(r.url)}</td>
+                  <td class="px-4 py-3 font-mono">
+                    <span class="text-[#dfe2ee]">${escapeHtml(r.tokenEnvVar)}</span>
+                    <span class="ml-2 text-[11px] ${r.tokenEnvConfigured ? 'text-[#4edea3]' : 'text-[#ac8889]'}">${r.tokenEnvConfigured ? 'Env Ready' : 'Not set'}</span>
+                  </td>
+                  <td class="px-4 py-3 font-mono ${r.enabled ? 'text-[#4edea3]' : 'text-[#ac8889]'}">${r.enabled ? 'Enabled' : 'Disabled'}</td>
+                  <td class="px-6 py-3 text-right whitespace-nowrap space-x-3">
+                    <button type="button" data-action="settings-toggle-docker-registry" data-id="${escapeHtml(r.id)}" class="text-[#89ceff] hover:text-[#dfe2ee] cursor-pointer">${r.enabled ? 'Disable' : 'Enable'}</button>
+                    ${
+                      r.id !== 'reg-dockerhub'
+                        ? `<button type="button" data-action="settings-delete-docker-registry" data-id="${escapeHtml(r.id)}" class="text-[#e5bdbe] hover:text-[#ffb3b6] cursor-pointer">Delete</button>`
+                        : ''
+                    }
+                  </td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Materialized Config Preview -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-5 py-3 bg-[#1c2028] border-b border-[#5c3f40]/55 flex items-center justify-between gap-2 text-xs">
+          <span class="font-mono text-[#89ceff]">/usr/local/etc/daemondeck/docker-registry.conf</span>
+          <button type="button" data-action="copy-docker-config" class="px-2.5 py-1 rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 cursor-pointer">
+            ${icon('copy', 'w-3 h-3')} Copy
+          </button>
+        </div>
+        <pre class="p-4 bg-[#0a0e16] font-mono text-xs text-[#dfe2ee] leading-relaxed overflow-x-auto max-h-64 whitespace-pre">${escapeHtml(previewText)}</pre>
+      </section>
+    </div>
+  `;
+}
+
+function renderAutoscaleTab(ui: ClientUIState, s: HostSettings): string {
+  const orch = s.orchestration;
+  const backend = ui.backend!;
+  const targetType = ui.autoscaleFormTargetType || 'jail';
+  const watchdogPreview =
+    ui.watchdogPreviewText || '# Save a policy or refresh to inspect autoscale-watchdog.sh';
+
+  return `
+    <div class="space-y-6">
+      <!-- Global Minimal K8s Controller Settings -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-6">
+        <div class="mb-4">
+          <h2 class="text-sm font-semibold text-[#dfe2ee]">Minimal K8s-Style FreeBSD Jail Autoscale &amp; Self-Healing Watchdog</h2>
+          <p class="text-xs text-[#e5bdbe] mt-1">Automatically enforce CPU (<code class="font-mono text-[#89ceff]">rctl pcpu</code>), RAM (<code class="font-mono text-[#89ceff]">rctl memoryuse</code>), and HDD (<code class="font-mono text-[#89ceff]">ZFS quota</code>) limits plus HTTP/TCP backend health probes (HTTP 500/5xx/timeouts). Spawn new replica jails, restart, kill, or roll back snapshots automatically.</p>
+        </div>
+
+        <form data-form="settings-update-autoscale-global" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-end text-xs">
+          <label class="flex items-center gap-2.5 py-2 cursor-pointer text-[#dfe2ee]">
+            <input type="checkbox" name="watchdogEnabled" ${orch.watchdogEnabled ? 'checked' : ''} class="accent-[#e11d48]" />
+            <span>Enable Watchdog Controller</span>
+          </label>
+          <label class="block">
+            <span class="block text-[#e5bdbe] mb-1">Probe Interval (sec)</span>
+            <input type="number" name="defaultCheckIntervalSec" value="${orch.defaultCheckIntervalSec}" min="5" max="300" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+          </label>
+          <label class="block">
+            <span class="block text-[#e5bdbe] mb-1">Max Host Replicas Cap</span>
+            <input type="number" name="maxHostReplicasTotal" value="${orch.maxHostReplicasTotal}" min="1" max="64" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+          </label>
+          <label class="block">
+            <span class="block text-[#e5bdbe] mb-1">Proxy Load Balance</span>
+            <select name="loadBalanceStrategy" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+              <option value="least-conn" ${orch.loadBalanceStrategy === 'least-conn' ? 'selected' : ''}>least-conn</option>
+              <option value="round-robin" ${orch.loadBalanceStrategy === 'round-robin' ? 'selected' : ''}>round-robin</option>
+              <option value="ip-hash" ${orch.loadBalanceStrategy === 'ip-hash' ? 'selected' : ''}>ip-hash</option>
+            </select>
+          </label>
+          <button type="submit" class="px-4 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] border border-[#5c3f40] text-[#dfe2ee] font-medium whitespace-nowrap cursor-pointer">Save Controller</button>
+        </form>
+      </section>
+
+      <!-- Active Autoscale & Health Policies with Live Remediation Triggers -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-6 py-4 bg-[#1c2028] border-b border-[#5c3f40]/55 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-sm font-semibold text-[#dfe2ee]">Active Container &amp; Domain Scaling / Health Policies</h2>
+            <p class="text-xs text-[#e5bdbe] mt-0.5">Trigger live probe simulations to watch DaemonDeck spawn real replica jails, restart, kill, or roll back snapshots.</p>
+          </div>
+          <span class="font-mono text-xs text-[#ac8889]">${orch.policies.length} policies</span>
+        </div>
+
+        <div class="divide-y divide-[#5c3f40]/45">
+          ${
+            orch.policies.length === 0
+              ? `<div class="p-6 text-xs text-[#ac8889]">No autoscale or health policies configured yet. Add one below.</div>`
+              : orch.policies
+                  .map(
+                    (pol) => `
+              <div class="p-5 space-y-3">
+                <div class="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div class="flex flex-wrap items-center gap-2.5">
+                      <span class="text-sm font-semibold text-[#dfe2ee]">${escapeHtml(pol.name)}</span>
+                      <span class="font-mono text-xs text-[#89ceff]">${pol.targetType === 'domain' ? 'Domain' : 'Jail'}: ${escapeHtml(pol.targetLabel)}</span>
+                      <span class="font-mono text-xs ${pol.lastHealthStatus === 'Healthy' ? 'text-[#4edea3]' : pol.lastHealthStatus === 'Degraded' ? 'text-[#fbbf24]' : 'text-[#ffb3b6]'}">
+                        ${escapeHtml(pol.lastHealthStatus)}${pol.lastHttpCode ? ` (HTTP ${pol.lastHttpCode})` : ''}
+                      </span>
+                      <span class="font-mono text-xs text-[#e5bdbe] tabular-nums">Replicas: ${pol.currentReplicas}/${pol.maxReplicas}</span>
+                    </div>
+                    <div class="font-mono text-[11px] text-[#ac8889] mt-1">
+                      Limits: CPU ≤ ${pol.cpuLimitPct}% (@${pol.cpuTriggerPct}%) · RAM ≤ ${pol.ramLimitMb}MB (@${pol.ramTriggerPct}%) · HDD ≤ ${pol.hddLimitGb}GB (@${pol.hddTriggerPct}%) → <span class="text-[#fbbf24]">${escapeHtml(pol.onLimitReached)}</span>
+                    </div>
+                    <div class="font-mono text-[11px] text-[#ac8889] mt-0.5">
+                      Health Probe: ${pol.healthCheckEnabled ? `${escapeHtml(pol.healthProtocol.toUpperCase())} :${pol.healthPort}${escapeHtml(pol.healthPath)} · trigger=${escapeHtml(pol.triggerMode)} (${pol.failureThreshold}x) → <span class="text-[#ffb3b6]">${escapeHtml(pol.onUnhealthy)}</span>` : 'Disabled'}
+                    </div>
+                    <div class="text-xs text-[#e5bdbe] mt-1">Last status: ${escapeHtml(pol.lastActionSummary)}</div>
+                  </div>
+                  <div class="flex items-center gap-3 text-xs shrink-0">
+                    <button type="button" data-action="settings-toggle-policy" data-id="${escapeHtml(pol.id)}" class="text-[#89ceff] hover:text-[#dfe2ee] cursor-pointer">${pol.enabled ? 'Disable' : 'Enable'}</button>
+                    <button type="button" data-action="settings-delete-policy" data-id="${escapeHtml(pol.id)}" class="text-[#e5bdbe] hover:text-[#ffb3b6] cursor-pointer">Delete</button>
+                  </div>
+                </div>
+
+                <!-- Live Backend Probe & Trigger Toolbar -->
+                <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-[#5c3f40]/35 text-[11px] font-mono">
+                  <span class="text-[#ac8889] mr-1">Test Watchdog Action:</span>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="http-500" class="px-2.5 py-1 rounded bg-[#e11d48]/15 hover:bg-[#e11d48]/25 border border-[#e11d48]/60 text-[#ffb3b6] whitespace-nowrap shrink-0 cursor-pointer">Simulate HTTP 500</button>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="timeout" class="px-2.5 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#fbbf24] whitespace-nowrap shrink-0 cursor-pointer">Simulate Timeout</button>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="overload-cpu" class="px-2.5 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] whitespace-nowrap shrink-0 cursor-pointer">Simulate CPU Overload</button>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="overload-ram" class="px-2.5 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] whitespace-nowrap shrink-0 cursor-pointer">Simulate RAM Limit</button>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="overload-hdd" class="px-2.5 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] whitespace-nowrap shrink-0 cursor-pointer">Simulate HDD Quota</button>
+                  <button type="button" data-action="settings-probe-policy" data-id="${escapeHtml(pol.id)}" data-scenario="healthy-200" class="px-2.5 py-1 rounded bg-[#0a0e16] hover:bg-[#262a33] border border-[#5c3f40] text-[#4edea3] whitespace-nowrap shrink-0 cursor-pointer">Probe HTTP 200 OK</button>
+                </div>
+              </div>`
+                  )
+                  .join('')
+          }
+        </div>
+      </section>
+
+      <!-- Create New Autoscale + Resource Limits + Health Check Policy -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-6">
+        <h2 class="text-sm font-semibold text-[#dfe2ee] mb-1">Add Autoscale, Resource Limits &amp; Backend Health Check Policy</h2>
+        <p class="text-xs text-[#e5bdbe] mb-5">Attach CPU, RAM, and HDD ZFS quota limits plus HTTP 500 / 5xx / timeout self-healing actions to any jailed container or proxy domain.</p>
+
+        <form data-form="settings-save-autoscale-policy" class="space-y-5 text-xs">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">Policy Name *</span>
+              <input required name="name" placeholder="e.g. Storefront Overload & 500 Guard" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+            </label>
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">Target Scope *</span>
+              <select name="targetType" data-select="autoscale-target-type" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                <option value="jail" ${targetType === 'jail' ? 'selected' : ''}>Container / FreeBSD Jail</option>
+                <option value="domain" ${targetType === 'domain' ? 'selected' : ''}>Proxy Domain</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1">${targetType === 'domain' ? 'Target Domain *' : 'Target Container / Jail *'}</span>
+              <select required name="targetId" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                ${
+                  targetType === 'domain'
+                    ? (backend.domains || [])
+                        .map(
+                          (dom) =>
+                            `<option value="${escapeHtml(dom.id)}">${escapeHtml(dom.domain)} → ${escapeHtml(dom.targetJailName)}</option>`
+                        )
+                        .join('')
+                    : backend.jails
+                        .map(
+                          (j) =>
+                            `<option value="${j.jid}">#${j.jid} ${escapeHtml(j.name)} (${escapeHtml(j.originImage)})</option>`
+                        )
+                        .join('')
+                }
+              </select>
+            </label>
+          </div>
+
+          <!-- Resource Limits & Scaling -->
+          <div class="pt-4 border-t border-[#5c3f40]/55 space-y-3">
+            <div class="text-xs font-semibold text-[#89ceff]">1. CPU, RAM &amp; HDD Limits + Overload Action</div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">CPU Limit (%)</span>
+                <input type="number" name="cpuLimitPct" value="200" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">CPU Trigger (%)</span>
+                <input type="number" name="cpuTriggerPct" value="80" min="30" max="100" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">RAM Limit (MB)</span>
+                <input type="number" name="ramLimitMb" value="2048" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">RAM Trigger (%)</span>
+                <input type="number" name="ramTriggerPct" value="85" min="30" max="100" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">HDD Limit (GB)</span>
+                <input type="number" name="hddLimitGb" value="25" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">HDD Trigger (%)</span>
+                <input type="number" name="hddTriggerPct" value="90" min="30" max="100" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <label class="block sm:col-span-2">
+                <span class="block text-[#e5bdbe] mb-1">When CPU / RAM / HDD Limit Is Reached</span>
+                <select name="onLimitReached" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="spawn-replica">Spawn Another Jailed Replica (Minimal K8s)</option>
+                  <option value="restart">Graceful Restart Container / Jail</option>
+                  <option value="kill-respawn">Kill &amp; Respawn Fresh Replica Jail</option>
+                  <option value="throttle-rctl">Hard rctl CPU Throttle (-25% cap)</option>
+                  <option value="snapshot-stop">Capture ZFS Snapshot &amp; Stop Jail</option>
+                  <option value="alert-only">Alert Only (Email / Telegram)</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Min / Max Replicas</span>
+                <div class="grid grid-cols-2 gap-2">
+                  <input type="number" name="minReplicas" value="1" min="1" max="16" aria-label="Min replicas" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="maxReplicas" value="4" min="1" max="32" aria-label="Max replicas" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-2.5 py-2 font-mono text-[#dfe2ee]" />
+                </div>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Cooldown (sec)</span>
+                <input type="number" name="cooldownSec" value="60" min="10" max="3600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+          </div>
+
+          <!-- Backend Health Check & Error 500 Remediation -->
+          <div class="pt-4 border-t border-[#5c3f40]/55 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-[#89ceff]">2. Backend Health Check &amp; Error 500 / Failure Remediation</div>
+              <label class="flex items-center gap-2 cursor-pointer text-[#dfe2ee]">
+                <input type="checkbox" name="healthCheckEnabled" checked class="accent-[#e11d48]" />
+                <span>Enable Health Check Probe</span>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Protocol</span>
+                <select name="healthProtocol" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                  <option value="tcp">TCP Socket</option>
+                  <option value="exec">jexec Command</option>
+                </select>
+              </label>
+              <label class="block sm:col-span-2">
+                <span class="block text-[#e5bdbe] mb-1">Health Endpoint Path</span>
+                <input name="healthPath" value="/healthz" placeholder="/healthz" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Port</span>
+                <input type="number" name="healthPort" value="8080" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Retries Before Action</span>
+                <input type="number" name="failureThreshold" value="2" min="1" max="10" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Failure Trigger Mode</span>
+                <select name="triggerMode" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="5xx">Any 5xx Error (500, 502, 503, 504)</option>
+                  <option value="500-only">HTTP 500 Internal Server Error Only</option>
+                  <option value="non-2xx">Any Non-2xx (4xx &amp; 5xx)</option>
+                  <option value="timeout-only">Timeout / Connection Refused Only</option>
+                </select>
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Custom Error Codes</span>
+                <input name="unhealthyStatusCodes" value="500,502,503,504" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+              </label>
+              <label class="block">
+                <span class="block text-[#e5bdbe] mb-1">Action on Error 500 / Unhealthy</span>
+                <select name="onUnhealthy" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
+                  <option value="spawn-replica">Spawn New Replica Jail</option>
+                  <option value="restart">Restart Jail Immediately</option>
+                  <option value="kill">Kill Failing Jail</option>
+                  <option value="kill-respawn">Kill &amp; Spawn Clean Replacement</option>
+                  <option value="rollback-snapshot">Rollback ZFS Snapshot &amp; Restart</option>
+                  <option value="drain-proxy">Drain Backend from Proxy Pool</option>
+                  <option value="alert-only">Alert Only (Email / Telegram)</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
+          <div class="pt-3 border-t border-[#5c3f40]/55 flex justify-end">
+            <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium cursor-pointer">Save &amp; Arm Autoscale / Health Policy</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Recent Watchdog Events & Materialized Script -->
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+          <div class="px-5 py-3.5 bg-[#1c2028] border-b border-[#5c3f40]/55 flex items-center justify-between text-xs">
+            <h2 class="font-semibold text-[#dfe2ee]">Recent Watchdog &amp; Scaling Events</h2>
+            <span class="font-mono text-[#ac8889]">${orch.events.length} events</span>
+          </div>
+          <div class="divide-y divide-[#5c3f40]/45 max-h-72 overflow-y-auto text-xs">
+            ${orch.events
+              .slice(0, 12)
+              .map(
+                (ev) => `
+              <div class="px-5 py-3 space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-medium text-[#dfe2ee]">${escapeHtml(ev.policyName)}</span>
+                  <span class="font-mono text-[11px] ${ev.outcome === 'Scaled' ? 'text-[#89ceff]' : ev.outcome === 'Recovered' ? 'text-[#4edea3]' : ev.outcome === 'Killed' ? 'text-[#ffb3b6]' : 'text-[#fbbf24]'}">${escapeHtml(ev.outcome)}</span>
+                </div>
+                <div class="font-mono text-[11px] text-[#ac8889]">${escapeHtml(ev.trigger)}</div>
+                <div class="text-[11px] text-[#e5bdbe]">${escapeHtml(ev.actionTaken)}</div>
+                <div class="font-mono text-[10px] text-[#ac8889]">${escapeHtml(ev.timestamp)}</div>
+              </div>`
+              )
+              .join('')}
+          </div>
+        </section>
+
+        <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden flex flex-col">
+          <div class="px-5 py-3 bg-[#1c2028] border-b border-[#5c3f40]/55 flex items-center justify-between gap-2 text-xs">
+            <span class="font-mono text-[#89ceff]">/usr/local/etc/daemondeck/autoscale-watchdog.sh</span>
+            <button type="button" data-action="copy-watchdog-script" class="px-2.5 py-1 rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 cursor-pointer">
+              ${icon('copy', 'w-3 h-3')} Copy
+            </button>
+          </div>
+          <pre class="p-4 bg-[#0a0e16] font-mono text-xs text-[#dfe2ee] leading-relaxed overflow-auto max-h-72 whitespace-pre flex-1">${escapeHtml(watchdogPreview)}</pre>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
 export function renderPlatformSettingsView(ui: ClientUIState): string {
   const s = ui.backend!.settings;
   const activeTab = ui.settingsTab || 'general';
@@ -1291,6 +2148,15 @@ export function renderPlatformSettingsView(ui: ClientUIState): string {
       break;
     case 'services':
       bodyHtml = renderServicesTab(ui, s);
+      break;
+    case 'ssl':
+      bodyHtml = renderSslTab(ui, s);
+      break;
+    case 'docker':
+      bodyHtml = renderDockerTab(ui, s);
+      break;
+    case 'autoscale':
+      bodyHtml = renderAutoscaleTab(ui, s);
       break;
     case 'ai':
       bodyHtml = renderAiTab(s);
@@ -1316,7 +2182,7 @@ export function renderPlatformSettingsView(ui: ClientUIState): string {
     <div class="space-y-6">
       <div>
         <h1 class="text-xl font-semibold tracking-tight text-[#dfe2ee]">Host &amp; Platform Settings</h1>
-        <p class="text-sm text-[#e5bdbe] mt-1">Configure FreeBSD reverse proxies &amp; Apache services, multi-model AI routing, Email/Telegram alerts, log rotation, domain-scoped users, pkg/apk repos, and remote backups.</p>
+        <p class="text-sm text-[#e5bdbe] mt-1">Configure FreeBSD reverse proxies, Let's Encrypt SSL, Docker registry &amp; pull proxies, minimal K8s autoscaling &amp; health watchdogs, multi-model AI, alerts, RBAC, and backups.</p>
       </div>
 
       <!-- Segmented Sub-Tab Navigation -->

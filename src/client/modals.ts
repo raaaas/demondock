@@ -129,11 +129,16 @@ function renderDomainModal(ui: ClientUIState): string {
             </div>
           </div>
 
-          <div class="pt-4 border-t border-[#5c3f40]/55 flex justify-end gap-2.5">
-            <button type="button" data-action="close-domain-modal" class="px-4 py-2 rounded-md bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#dfe2ee] cursor-pointer">Cancel</button>
-            <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium cursor-pointer">
-              ${isEdit ? 'Save Domain Route' : mode === 'oci' ? 'Install Jail & Route Domain' : 'Create Domain Route'}
+          <div class="pt-4 border-t border-[#5c3f40]/55 flex flex-wrap items-center justify-between gap-2.5">
+            <button type="button" data-action="open-autoscale-settings" class="px-3 py-1.5 rounded-md bg-[#0f131c] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] inline-flex items-center gap-1.5 cursor-pointer">
+              ${icon('activity', 'w-3.5 h-3.5')} Domain Autoscale &amp; 500 Health Policy
             </button>
+            <div class="flex items-center gap-2.5">
+              <button type="button" data-action="close-domain-modal" class="px-4 py-2 rounded-md bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#dfe2ee] cursor-pointer">Cancel</button>
+              <button type="submit" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium cursor-pointer">
+                ${isEdit ? 'Save Domain Route' : mode === 'oci' ? 'Install Jail & Route Domain' : 'Create Domain Route'}
+              </button>
+            </div>
           </div>
         </form>
       </div>
@@ -165,13 +170,18 @@ function renderAddJailModal(ui: ClientUIState): string {
         <form data-form="add-jail" class="p-6 overflow-y-auto space-y-5 text-xs">
           <!-- Mode Toggle -->
           <div>
-            <div class="inline-flex rounded-md bg-[#0a0e16] border border-[#5c3f40] p-0.5 text-xs">
-              <button type="button" data-action="add-jail-mode" data-mode="oci" class="px-3.5 py-1.5 rounded transition-colors cursor-pointer ${
+            <div class="inline-flex flex-wrap rounded-md bg-[#0a0e16] border border-[#5c3f40] p-0.5 text-xs">
+              <button type="button" data-action="add-jail-mode" data-mode="oci" class="px-3.5 py-1.5 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 mode === 'oci'
                   ? 'bg-[#262a33] text-[#dfe2ee] font-medium'
                   : 'text-[#e5bdbe] hover:text-[#dfe2ee]'
               }">Dockerfile / YAML Stack</button>
-              <button type="button" data-action="add-jail-mode" data-mode="custom" class="px-3.5 py-1.5 rounded transition-colors cursor-pointer ${
+              <button type="button" data-action="add-jail-mode" data-mode="docker-hub" class="px-3.5 py-1.5 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                mode === 'docker-hub'
+                  ? 'bg-[#262a33] text-[#89ceff] font-medium'
+                  : 'text-[#e5bdbe] hover:text-[#dfe2ee]'
+              }">Docker Hub Search</button>
+              <button type="button" data-action="add-jail-mode" data-mode="custom" class="px-3.5 py-1.5 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 mode === 'custom'
                   ? 'bg-[#262a33] text-[#dfe2ee] font-medium'
                   : 'text-[#e5bdbe] hover:text-[#dfe2ee]'
@@ -181,8 +191,90 @@ function renderAddJailModal(ui: ClientUIState): string {
           </div>
 
           ${
-            mode === 'oci'
+            mode === 'docker-hub'
               ? `
+            <div class="space-y-4">
+              <div class="space-y-2">
+                <span class="block text-[#e5bdbe]">Search Docker Hub Registry Directly</span>
+                <div class="flex items-center gap-2">
+                  <input
+                    id="dd-modal-docker-query"
+                    type="text"
+                    value="${escapeHtml(ui.dockerSearchQuery)}"
+                    placeholder="e.g. redis, postgres, nginx, grafana/grafana"
+                    class="flex-1 bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]"
+                  />
+                  <button type="button" data-action="modal-docker-search" ${ui.dockerSearchLoading ? 'disabled' : ''} class="px-3.5 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] border border-[#5c3f40] text-[#89ceff] font-medium whitespace-nowrap shrink-0 cursor-pointer">
+                    ${ui.dockerSearchLoading ? 'Searching...' : 'Search'}
+                  </button>
+                </div>
+                ${
+                  ui.dockerSearchResults.length > 0
+                    ? `
+                  <div class="max-h-40 overflow-y-auto bg-[#0a0e16] border border-[#5c3f40] rounded-md divide-y divide-[#5c3f40]/40">
+                    ${ui.dockerSearchResults
+                      .slice(0, 8)
+                      .map(
+                        (img) => `
+                      <button type="button" data-action="modal-select-docker-image" data-image="${escapeHtml(img.name)}" data-tag="${escapeHtml(img.defaultTag)}" data-port="${img.defaultPort}" class="w-full px-3 py-2 text-left hover:bg-[#1c2028] flex items-center justify-between gap-2 cursor-pointer ${
+                        ui.selectedDockerImage?.name === img.name ? 'bg-[#1c2028] text-[#89ceff]' : ''
+                      }">
+                        <div class="min-w-0">
+                          <div class="font-mono text-xs text-[#dfe2ee] truncate">${escapeHtml(img.name)}:${escapeHtml(img.defaultTag)} ${img.isOfficial ? '<span class="text-[#4edea3]">(Official)</span>' : ''}</div>
+                          <div class="text-[11px] text-[#ac8889] truncate">${escapeHtml(img.description)}</div>
+                        </div>
+                        <span class="font-mono text-[11px] text-[#fbbf24] shrink-0">★ ${img.starCount.toLocaleString()}</span>
+                      </button>`
+                      )
+                      .join('')}
+                  </div>`
+                    : `<div class="text-[11px] text-[#ac8889]">Search Docker Hub above or type any image reference below (uses server token env if configured).</div>`
+                }
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label class="block sm:col-span-2">
+                  <span class="block text-[#e5bdbe] mb-1">Docker Image *</span>
+                  <input required name="dockerImage" value="${escapeHtml(ui.selectedDockerImage?.name || 'nginx')}" placeholder="e.g. redis or grafana/grafana" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">Tag *</span>
+                  <input required name="dockerTag" value="${escapeHtml(ui.selectedDockerImage?.defaultTag || 'alpine')}" placeholder="latest" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">Jail Name (optional)</span>
+                  <input name="name" value="${escapeHtml(ui.selectedDockerImage ? ui.selectedDockerImage.name.split('/').pop() || '' : '')}" placeholder="auto from image" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">Container Port</span>
+                  <input type="number" name="dockerPort" value="${ui.selectedDockerImage?.defaultPort || 80}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">Host Port</span>
+                  <input type="number" name="hostPort" value="${ui.selectedDockerImage?.defaultPort || 8080}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">rctl CPU Limit (%)</span>
+                  <input type="number" name="cpuLimitPct" value="200" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">rctl RAM Limit (MB)</span>
+                  <input type="number" name="memLimitMb" value="1024" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1">ZFS HDD Quota (GB)</span>
+                  <input type="number" name="hddLimitGb" value="20" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+              </div>
+            </div>`
+              : mode === 'oci'
+                ? `
             <div class="space-y-4">
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label class="block">
@@ -199,7 +291,7 @@ function renderAddJailModal(ui: ClientUIState): string {
                 <textarea required name="ociSource" rows="7" spellcheck="false" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md p-3 font-mono text-xs text-[#dfe2ee] leading-relaxed">${escapeHtml(defaultOci)}</textarea>
               </label>
             </div>`
-              : `
+                : `
             <div class="space-y-4">
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label class="block">
@@ -243,18 +335,22 @@ function renderAddJailModal(ui: ClientUIState): string {
                 </label>
               </div>
 
-              <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+              <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
                 <label class="block">
-                  <span class="block text-[#e5bdbe] mb-1.5">rctl CPU Limit (%)</span>
+                  <span class="block text-[#e5bdbe] mb-1.5">rctl CPU (%)</span>
                   <input type="number" name="cpuLimitPct" value="200" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
-                  <span class="block text-[#e5bdbe] mb-1.5">rctl RAM Limit (MB)</span>
+                  <span class="block text-[#e5bdbe] mb-1.5">rctl RAM (MB)</span>
                   <input type="number" name="memLimitMb" value="2048" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                </label>
+                <label class="block">
+                  <span class="block text-[#e5bdbe] mb-1.5">ZFS HDD (GB)</span>
+                  <input type="number" name="hddLimitGb" value="25" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="flex items-center gap-2 py-2 cursor-pointer text-[#dfe2ee]">
                   <input type="checkbox" name="readOnlyRoot" class="accent-[#e11d48]" />
-                  <span>Read-only rootfs</span>
+                  <span>Read-only root</span>
                 </label>
               </div>
             </div>`

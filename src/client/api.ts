@@ -1,6 +1,7 @@
 import type {
   BackendState,
   CatalogApp,
+  DockerSearchResultItem,
   HostSettings,
   TranspileResult,
   TranspilerMode,
@@ -530,6 +531,123 @@ export const api = {
     requestJson<ApiMutationResponse>(`/api/settings/backups/history/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  updateSslSettings: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/ssl', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  issueSslCertificate: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/ssl/certificates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  renewSslCertificate: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/ssl/certificates/${encodeURIComponent(id)}/renew`, {
+      method: 'POST',
+    }),
+
+  toggleSslAutoRenew: (id: string) =>
+    requestJson<ApiMutationResponse>(
+      `/api/settings/ssl/certificates/${encodeURIComponent(id)}/auto-renew`,
+      { method: 'PATCH' }
+    ),
+
+  deleteSslCertificate: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/ssl/certificates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getSslPreview: (engine?: string) =>
+    requestJson<{ ok: boolean; engine: string; config: string; acmeScript: string }>(
+      `/api/settings/ssl/preview${engine ? `?engine=${encodeURIComponent(engine)}` : ''}`
+    ),
+
+  searchDockerHub: (q: string) =>
+    requestJson<{
+      ok: boolean;
+      query: string;
+      source: 'docker-hub-live' | 'cached-catalog';
+      results: DockerSearchResultItem[];
+    }>(`/api/docker/search?q=${encodeURIComponent(q)}`),
+
+  deployDockerImage: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/docker/deploy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateDockerSettings: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/docker', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  addDockerRegistry: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/docker/registries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleDockerRegistry: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/docker/registries/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+    }),
+
+  deleteDockerRegistry: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/docker/registries/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getDockerConfigPreview: () =>
+    requestJson<{ ok: boolean; config: string }>('/api/settings/docker/preview'),
+
+  updateAutoscaleGlobal: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/autoscale', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  saveAutoscalePolicy: (payload: Record<string, unknown>) =>
+    requestJson<ApiMutationResponse>('/api/settings/autoscale/policies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleAutoscalePolicy: (id: string) =>
+    requestJson<ApiMutationResponse>(
+      `/api/settings/autoscale/policies/${encodeURIComponent(id)}/toggle`,
+      { method: 'PATCH' }
+    ),
+
+  deleteAutoscalePolicy: (id: string) =>
+    requestJson<ApiMutationResponse>(`/api/settings/autoscale/policies/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  probeAutoscalePolicy: (
+    id: string,
+    scenario:
+      | 'healthy-200'
+      | 'http-500'
+      | 'http-503'
+      | 'timeout'
+      | 'overload-cpu'
+      | 'overload-ram'
+      | 'overload-hdd'
+  ) =>
+    requestJson<ApiMutationResponse>(
+      `/api/settings/autoscale/policies/${encodeURIComponent(id)}/probe`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ scenario }),
+      }
+    ),
+
+  getWatchdogPreview: () =>
+    requestJson<{ ok: boolean; script: string }>('/api/settings/autoscale/preview'),
 
   aiChat: (payload: {
     messages: { role: 'user' | 'model'; text: string }[];

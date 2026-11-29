@@ -3,7 +3,15 @@ import path from 'path';
 
 export interface OpsScriptEntry {
   relativePath: string;
-  category: 'Install' | 'Update' | 'Maintain' | 'Backup' | 'Operations' | 'Library' | 'AI Docs';
+  category:
+    | 'Install'
+    | 'Update'
+    | 'Maintain'
+    | 'Backup'
+    | 'Operations'
+    | 'Library'
+    | 'AI Docs'
+    | 'SSL Docs';
   description: string;
   sizeBytes: number;
 }
@@ -16,6 +24,11 @@ const SCRIPT_METADATA: Record<
     category: 'AI Docs',
     description: 'Complete AI Assistant operational handbook, REST API spec, docker-file.yaml schema, and FreeBSD SRE playbooks.',
     order: 0,
+  },
+  'docs/SSL_PROXY_GUIDE.md': {
+    category: 'SSL Docs',
+    description: 'FreeBSD Let\'s Encrypt direct (HTTP-01) & behind-the-cloud (DNS-01) SSL guide across all 7 proxy engines + instructions to add a new engine.',
+    order: 0.5,
   },
   'scripts/freebsd/install.sh': {
     category: 'Install',
@@ -67,6 +80,17 @@ export function listOpsScriptFiles(projectRoot: string): OpsScriptEntry[] {
     });
   }
 
+  const sslGuidePath = path.resolve(projectRoot, 'docs', 'SSL_PROXY_GUIDE.md');
+  if (fs.existsSync(sslGuidePath) && fs.statSync(sslGuidePath).isFile()) {
+    const meta = SCRIPT_METADATA['docs/SSL_PROXY_GUIDE.md'];
+    results.push({
+      relativePath: 'docs/SSL_PROXY_GUIDE.md',
+      category: meta.category,
+      description: meta.description,
+      sizeBytes: fs.statSync(sslGuidePath).size,
+    });
+  }
+
   const scriptsDir = path.resolve(projectRoot, 'scripts', 'freebsd');
   if (fs.existsSync(scriptsDir)) {
     for (const entry of fs.readdirSync(scriptsDir, { withFileTypes: true })) {
@@ -108,6 +132,19 @@ export function resolveOpsScriptPath(projectRoot: string, rawRelativePath: strin
     return agentPath;
   }
 
+  if (cleaned === 'docs/SSL_PROXY_GUIDE.md') {
+    const guidePath = path.resolve(normalizedRoot, 'docs', 'SSL_PROXY_GUIDE.md');
+    if (!fs.existsSync(guidePath) || !fs.statSync(guidePath).isFile()) {
+      throw new Error('docs/SSL_PROXY_GUIDE.md not found');
+    }
+    const realDocs = fs.realpathSync(path.resolve(normalizedRoot, 'docs'));
+    const realGuide = fs.realpathSync(guidePath);
+    if (!realGuide.startsWith(realDocs + path.sep)) {
+      throw new Error('Access denied: symlink escape blocked');
+    }
+    return realGuide;
+  }
+
   const scriptsBase = path.resolve(normalizedRoot, 'scripts', 'freebsd');
   const resolved = path.resolve(normalizedRoot, cleaned);
   if (!resolved.startsWith(scriptsBase + path.sep) || !resolved.endsWith('.sh')) {
@@ -145,7 +182,7 @@ export function buildOpsScriptsBundle(projectRoot: string): string {
     '#   sh daemondeck-freebsd-ops-scripts.sh',
     '#   sh scripts/freebsd/install.sh --dry-run',
     'set -eu',
-    'mkdir -p scripts/freebsd',
+    'mkdir -p scripts/freebsd docs',
     '',
   ];
 

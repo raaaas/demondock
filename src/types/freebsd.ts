@@ -83,6 +83,10 @@ export interface JailRecord {
   cpuLimitPct: number;
   memUsedMb: number;
   memLimitMb: number;
+  hddUsedGb?: number;
+  hddLimitGb?: number;
+  replicaOf?: string;
+  healthStatus?: 'Healthy' | 'Degraded' | 'Unhealthy' | 'Unknown';
   baseTemplate: string;
   linuxulator: boolean;
   readOnlyRoot: boolean;
@@ -241,6 +245,9 @@ export interface ArtifactFileEntry {
 export type SettingsTabId =
   | 'general'
   | 'services'
+  | 'ssl'
+  | 'docker'
+  | 'autoscale'
   | 'ai'
   | 'alerts'
   | 'logs'
@@ -469,6 +476,187 @@ export interface BackupSettings {
   history: BackupRecord[];
 }
 
+export type SslChallengeMode =
+  | 'direct-http01'
+  | 'direct-tls-alpn01'
+  | 'behind-cloud-dns01';
+
+export type SslDnsProvider =
+  | 'cloudflare'
+  | 'route53'
+  | 'digitalocean'
+  | 'hetzner'
+  | 'gandi'
+  | 'porkbun'
+  | 'duckdns'
+  | 'custom-acme-dns';
+
+export type SslCaProvider =
+  | 'letsencrypt-prod'
+  | 'letsencrypt-staging'
+  | 'zerossl';
+
+export type SslKeyType = 'ec-256' | 'ec-384' | 'rsa-2048' | 'rsa-4096';
+
+export type SslRealIpHeader = 'CF-Connecting-IP' | 'X-Forwarded-For' | 'X-Real-IP';
+
+export interface SslCertificateRecord {
+  id: string;
+  primaryDomain: string;
+  sans: string[];
+  challengeMode: SslChallengeMode;
+  dnsProvider?: SslDnsProvider;
+  dnsApiEnvVar?: string;
+  dnsEnvConfigured?: boolean;
+  proxyEngine: ReverseProxyEngine | 'active';
+  behindCloud: boolean;
+  forceHttps: boolean;
+  hstsEnabled: boolean;
+  http2Enabled: boolean;
+  wildcard: boolean;
+  status: 'Active' | 'Pending DNS' | 'Renewing' | 'Staging';
+  issuer: string;
+  keyType: SslKeyType;
+  issuedAt: string;
+  expiresAt: string;
+  autoRenew: boolean;
+  lastDeployHook: string;
+}
+
+export interface SslPlatformSettings {
+  acmeEmail: string;
+  caProvider: SslCaProvider;
+  keyType: SslKeyType;
+  autoRenewEnabled: boolean;
+  renewBeforeDays: number;
+  behindCloudDefault: boolean;
+  trustCloudflareIps: boolean;
+  proxyProtocolV2: boolean;
+  realIpHeader: SslRealIpHeader;
+  trustedProxyCidrs: string;
+  defaultDnsProvider: SslDnsProvider;
+  defaultDnsEnvVar: string;
+  defaultDnsEnvConfigured?: boolean;
+  certificates: SslCertificateRecord[];
+}
+
+export interface DockerSearchResultItem {
+  name: string;
+  description: string;
+  starCount: number;
+  pullCount?: number;
+  isOfficial: boolean;
+  isAutomated?: boolean;
+  defaultTag: string;
+  defaultPort: number;
+  registry: string;
+}
+
+export interface DockerRegistryEntry {
+  id: string;
+  name: string;
+  url: string;
+  username: string;
+  tokenEnvVar: string;
+  tokenEnvConfigured?: boolean;
+  isDefault: boolean;
+  insecureSkipTls: boolean;
+  enabled: boolean;
+}
+
+export interface DockerRegistrySettings {
+  dockerHubUsername: string;
+  dockerHubTokenEnvVar: string;
+  dockerHubTokenConfigured?: boolean;
+  registryMirrorUrl: string;
+  httpProxy: string;
+  httpsProxy: string;
+  noProxy: string;
+  maxConcurrentPulls: number;
+  pullTimeoutSec: number;
+  registries: DockerRegistryEntry[];
+}
+
+export type LimitBreachAction =
+  | 'spawn-replica'
+  | 'restart'
+  | 'kill-respawn'
+  | 'throttle-rctl'
+  | 'snapshot-stop'
+  | 'alert-only';
+
+export type HealthFailAction =
+  | 'spawn-replica'
+  | 'restart'
+  | 'kill'
+  | 'kill-respawn'
+  | 'rollback-snapshot'
+  | 'drain-proxy'
+  | 'alert-only';
+
+export type HealthCheckProtocol = 'http' | 'https' | 'tcp' | 'exec';
+
+export type HealthTriggerMode = '500-only' | '5xx' | 'non-2xx' | 'timeout-only';
+
+export interface OrchestrationPolicy {
+  id: string;
+  name: string;
+  enabled: boolean;
+  targetType: 'jail' | 'domain';
+  targetId: string;
+  targetLabel: string;
+  // Resource Limits (FreeBSD rctl + ZFS quota)
+  cpuLimitPct: number;
+  cpuTriggerPct: number;
+  ramLimitMb: number;
+  ramTriggerPct: number;
+  hddLimitGb: number;
+  hddTriggerPct: number;
+  onLimitReached: LimitBreachAction;
+  // Minimal K8s Replica Pool
+  minReplicas: number;
+  maxReplicas: number;
+  currentReplicas: number;
+  cooldownSec: number;
+  scaleDownIdleMin: number;
+  // Health Check Watchdog
+  healthCheckEnabled: boolean;
+  healthProtocol: HealthCheckProtocol;
+  healthPath: string;
+  healthPort: number;
+  healthIntervalSec: number;
+  healthTimeoutSec: number;
+  failureThreshold: number;
+  triggerMode: HealthTriggerMode;
+  unhealthyStatusCodes: number[];
+  onUnhealthy: HealthFailAction;
+  // Runtime Status
+  consecutiveFailures: number;
+  lastHealthStatus: 'Healthy' | 'Degraded' | 'Unhealthy' | 'Pending';
+  lastHttpCode?: number;
+  lastCheckedAt?: string;
+  lastActionSummary?: string;
+}
+
+export interface OrchestrationEvent {
+  id: string;
+  timestamp: string;
+  policyId: string;
+  policyName: string;
+  trigger: string;
+  actionTaken: string;
+  outcome: 'Recovered' | 'Scaled' | 'Killed' | 'Alerted';
+}
+
+export interface OrchestrationSettings {
+  watchdogEnabled: boolean;
+  defaultCheckIntervalSec: number;
+  maxHostReplicasTotal: number;
+  loadBalanceStrategy: 'round-robin' | 'least-conn' | 'ip-hash';
+  policies: OrchestrationPolicy[];
+  events: OrchestrationEvent[];
+}
+
 export interface HostSettings {
   zpool: string;
   baseRelease: string;
@@ -478,6 +666,9 @@ export interface HostSettings {
   activeProxyEngine: ReverseProxyEngine;
   bsdServices: BsdServicePackage[];
   customInstalls: CustomSourceInstall[];
+  ssl: SslPlatformSettings;
+  docker: DockerRegistrySettings;
+  orchestration: OrchestrationSettings;
   ai: AiPlatformSettings;
   alerts: AlertsSettings;
   logRotation: LogRotationSettings;

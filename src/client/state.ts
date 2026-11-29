@@ -1,7 +1,11 @@
 import type {
   BackendState,
   CatalogApp,
+  DockerSearchResultItem,
   NavSection,
+  ReverseProxyEngine,
+  SettingsTabId,
+  SslChallengeMode,
   TranspileResult,
   TranspilerMode,
   TranspilerPreset,
@@ -102,8 +106,24 @@ export interface ClientUIState {
   aiArea: 'thinking' | 'working' | 'audit' | 'triage';
 
   // Host & Platform Settings Workspace
-  settingsTab: 'general' | 'services' | 'ai' | 'alerts' | 'logs' | 'access' | 'repos' | 'backups';
+  settingsTab: SettingsTabId;
   serviceCategoryFilter: 'all' | 'reverse-proxy' | 'apache-ecosystem';
+  sslPreviewEngine: ReverseProxyEngine;
+  sslPreviewMode: 'engine-config' | 'acme-script';
+  sslPreviewConfig: string;
+  sslPreviewScript: string;
+  sslPreviewLoading: boolean;
+  sslFormChallengeMode: SslChallengeMode;
+
+  // Direct Docker Hub Search & Autoscale Watchdog Previews
+  dockerSearchQuery: string;
+  dockerSearchResults: DockerSearchResultItem[];
+  dockerSearchSource: 'docker-hub-live' | 'cached-catalog' | '';
+  dockerSearchLoading: boolean;
+  selectedDockerImage: DockerSearchResultItem | null;
+  dockerConfigPreviewText: string;
+  watchdogPreviewText: string;
+  autoscaleFormTargetType: 'jail' | 'domain';
 
   // Drawers & Modals
   inspectorJid: number | null;
@@ -112,7 +132,7 @@ export interface ClientUIState {
   terminalTargetJid: number | null; // null = host root
   terminalHistory: TerminalEntry[];
   addJailModalOpen: boolean;
-  addJailMode: 'oci' | 'custom';
+  addJailMode: 'oci' | 'custom' | 'docker-hub';
   domainModalOpen: boolean;
   editingDomainId: string | null;
   domainSourceMode: 'existing' | 'oci';

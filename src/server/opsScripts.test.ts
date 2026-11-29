@@ -32,9 +32,10 @@ describe('FreeBSD server ops scripts & AGENT.md integration', () => {
       assert.ok(paths.includes(s), `Expected script ${s} to be listed`);
     }
     assert.equal(paths[0], 'AGENT.md', 'AGENT.md should be first in ordered listing');
+    assert.ok(paths.includes('docs/SSL_PROXY_GUIDE.md'), 'docs/SSL_PROXY_GUIDE.md must be listed');
   });
 
-  it('reads AGENT.md and install.sh cleanly', () => {
+  it('reads AGENT.md, docs/SSL_PROXY_GUIDE.md, and install.sh cleanly', () => {
     const doc = readOpsScriptFile(PROJECT_ROOT, 'AGENT.md');
     assert.equal(doc.relativePath, 'AGENT.md');
     assert.ok(doc.content.includes('docker-file.yaml'), 'AGENT.md must document docker-file.yaml');
@@ -44,6 +45,15 @@ describe('FreeBSD server ops scripts & AGENT.md integration', () => {
     assert.ok(doc.content.includes('scripts/freebsd/update.sh'), 'AGENT.md must document update.sh');
     assert.ok(doc.content.includes('scripts/freebsd/maintain.sh'), 'AGENT.md must document maintain.sh');
     assert.ok(doc.content.includes('scripts/freebsd/backup-restore.sh'), 'AGENT.md must document backup-restore.sh');
+
+    const sslGuide = readOpsScriptFile(PROJECT_ROOT, 'docs/SSL_PROXY_GUIDE.md');
+    assert.equal(sslGuide.relativePath, 'docs/SSL_PROXY_GUIDE.md');
+    assert.ok(sslGuide.content.includes('DNS-01'), 'SSL guide must cover behind-the-cloud DNS-01');
+    assert.ok(sslGuide.content.includes('HTTP-01'), 'SSL guide must cover direct HTTP-01');
+    assert.ok(sslGuide.content.includes('Adding a New Reverse Proxy Engine'), 'SSL guide must explain adding a new engine');
+    for (const eng of ['Nginx', 'Caddy', 'Apache 2.4', 'HAProxy', 'Traefik', 'Varnish 7', 'H2O']) {
+      assert.ok(sslGuide.content.includes(eng), `SSL guide must document ${eng}`);
+    }
 
     const inst = readOpsScriptFile(PROJECT_ROOT, 'scripts/freebsd/install.sh');
     assert.equal(inst.relativePath, 'scripts/freebsd/install.sh');
@@ -56,6 +66,8 @@ describe('FreeBSD server ops scripts & AGENT.md integration', () => {
       '../package.json',
       'package.json',
       '.env',
+      'docs/../package.json',
+      'docs/cover.png',
       'scripts/freebsd/../../package.json',
       'scripts/freebsd/install.sh\0.txt',
       '/etc/passwd',

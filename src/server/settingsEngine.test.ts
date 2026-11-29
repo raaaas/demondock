@@ -1,12 +1,18 @@
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  VALID_PROXY_ENGINES,
   createDefaultHostSettings,
   evaluateScopedAccess,
+  generateAcmeIssueScript,
   generateBackupPolicyConf,
+  generateEngineSslConfig,
   generateNewsyslogConf,
   generatePkgReposConf,
   generateServicesInstallScript,
+  isValidCertDomain,
+  isValidCidrList,
   isValidEmail,
   isValidEnvVarName,
   isValidTelegramChatId,
@@ -171,4 +177,43 @@ test('AI multi-model area routing resolves Thinking to Gemini and Working to Kir
   const working = resolveAiEndpointForArea(defaults, 'working');
   assert.equal(thinking.endpoint.provider, 'gemini');
   assert.equal(working.endpoint.provider, 'kiro');
+});
+
+test('SSL certificate domain & CIDR validators permit wildcards and reject shell/config injection', () => {
+  assert.equal(isValidCertDomain('app.example.com'), true);
+  assert.equal(isValidCertDomain('*.cloud.example.com'), true);
+  assert.equal(isValidCertDomain('bad.*.example.com'), false);
+  assert.equal(isValidCertDomain('app.example.com; id'), false);
+  assert.equal(isValidCertDomain('app.example.com\nssl_certificate /etc/passwd'), false);
+  assert.equal(isValidCidrList('173.245.48.0/20, 104.16.0.0/13'), true);
+  assert.equal(isValidCidrList('10.0.0.1; rm -rf /'), false);
+});
+
+test('Let\'s Encrypt acme.sh script supports direct HTTP-01 and behind-cloud DNS-01 and passes POSIX sh -n', () => {
+  const defaults = createDefaultHostSettings();
+  const script = generateAcmeIssueScript(defaults.ssl, 'haproxy');
+  assert.ok(script.startsWith('#!/bin/sh\n'));
+  assert.match(script, /--webroot "\$ACME_WEBROOT"/);
+  assert.match(script, /--dns dns_cf/);
+  assert.match(script, /CF_API_TOKEN/);
+  assert.match(script, /combined\.pem.*service haproxy reload/);
+
+  // Validate syntax using POSIX sh -n
+  execFileSync('sh', ['-n'], { input: script, stdio: ['pipe', 'pipe', 'pipe'] });
+});
+
+test('generateEngineSslConfig produces valid TLS & behind-cloud real-IP configs for all 7 FreeBSD engines', () => {
+  const defaults = createDefaultHostSettings();
+  for (const eng of VALID_PROXY_ENGINES) {
+    const cfg = generateEngineSslConfig(eng, defaults.ssl);
+    assert.ok(cfg.length > 150, `Expected non-empty TLS config for ${eng}`);
+    assert.match(cfg, /api\.bsd-edge\.example\.com|wildcard-cloud\.example\.com/);
+  }
+  assert.match(generateEngineSslConfig('nginx', defaults.ssl), /set_real_ip_from 173\.245\.48\.0\/20/);
+  assert.match(generateEngineSslConfig('caddy', defaults.ssl), /dns cloudflare \{env\.CF_API_TOKEN\}/);
+  assert.match(generateEngineSslConfig('apache24', defaults.ssl), /RemoteIPHeader CF-Connecting-IP/);
+  assert.match(generateEngineSslConfig('haproxy', defaults.ssl), /combined\.pem/);
+  assert.match(generateEngineSslConfig('traefik', defaults.ssl), /dnsChallenge:/);
+  assert.match(generateEngineSslConfig('varnish7', defaults.ssl), /write-proxy-v2 = on/);
+  assert.match(generateEngineSslConfig('h2o', defaults.ssl), /minimum-version: TLSv1\.2/);
 });
