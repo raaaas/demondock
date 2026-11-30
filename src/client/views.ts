@@ -1,5 +1,5 @@
 import type { BackendState, JailRecord, PfRule, ProxyDomain } from '../types/freebsd';
-import type { ClientUIState, OutputTab } from './state';
+import type { ClientUIState, InspectorTab, OutputTab } from './state';
 import { escapeHtml, formatBytes, formatMem, icon } from './dom';
 import { renderPlatformSettingsView } from './settingsView';
 
@@ -1813,6 +1813,384 @@ export function renderScriptsAndDocsView(ui: ClientUIState): string {
   `;
 }
 
+// ==================== ROUTED JAIL DETAIL PAGE (/jails/:jid) ====================
+
+export function renderJailDetailView(ui: ClientUIState): string {
+  const backend = ui.backend!;
+  const jid = ui.activeJailJid!;
+  const jail = backend.jails.find((j) => j.jid === jid) || null;
+
+  if (!jail) {
+    return `
+      <div class="space-y-6">
+        <div class="flex items-center gap-2 text-xs font-mono text-[#ac8889]">
+          <button data-action="nav" data-nav="jails" class="text-[#89ceff] hover:text-[#dfe2ee] inline-flex items-center gap-1.5 cursor-pointer">
+            ${icon('arrowLeft', 'w-3.5 h-3.5')} Containers &amp; Jails
+          </button>
+          <span>${icon('chevronRight', 'w-3.5 h-3.5')}</span>
+          <span>#${jid}</span>
+        </div>
+
+        <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg p-10 text-center space-y-4">
+          <div class="w-11 h-11 rounded-lg bg-[#0a0e16] border border-[#5c3f40] text-[#ffb3b6] mx-auto flex items-center justify-center">
+            ${icon('alert', 'w-5 h-5')}
+          </div>
+          <div>
+            <h1 class="text-lg font-semibold text-[#dfe2ee]">Jailed System #${jid} Not Found</h1>
+            <p class="text-sm text-[#e5bdbe] mt-1">This jail may have been destroyed or its JID has changed.</p>
+          </div>
+          <button data-action="nav" data-nav="jails" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+            ${icon('arrowLeft', 'w-3.5 h-3.5')} Back to Containers &amp; Jails
+          </button>
+        </section>
+      </div>
+    `;
+  }
+
+  const bind = formatJailBindSummary(jail);
+  const stateColor =
+    jail.state === 'Running'
+      ? 'text-[#4edea3]'
+      : jail.state === 'Paused'
+        ? 'text-[#fbbf24]'
+        : 'text-[#ffb3b6]';
+  const stateDot =
+    jail.state === 'Running'
+      ? 'bg-[#4edea3]'
+      : jail.state === 'Paused'
+        ? 'bg-[#fbbf24]'
+        : 'bg-[#ffb3b6]';
+
+  const tabs: { id: InspectorTab; label: string }[] = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'logs', label: `Logs (${jail.logs.length})` },
+    { id: 'jailconf', label: 'jail.conf' },
+    { id: 'rcd', label: 'rc.d' },
+    { id: 'fstab', label: 'fstab' },
+    { id: 'snapshots', label: `Snapshots (${jail.snapshots.length})` },
+    { id: 'json', label: 'JSON' },
+  ];
+
+  const siblingJails = jail.stackName
+    ? backend.jails.filter((other) => other.stackName === jail.stackName && other.jid !== jail.jid)
+    : [];
+
+  let tabBody = '';
+  if (ui.activeJailTab === 'overview') {
+    tabBody = `
+      <div class="space-y-6">
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 space-y-2">
+            <div class="text-xs font-medium text-[#ac8889]">Origin Image &amp; Base Template</div>
+            <div class="font-mono text-sm text-[#dfe2ee]">${escapeHtml(jail.originImage)}</div>
+            <div class="text-xs font-mono text-[#89ceff]">
+              ${escapeHtml(jail.baseTemplate)}${jail.linuxulator ? ' · Linuxulator ABI' : ' · Native FreeBSD rc.d'}
+            </div>
+            <div class="text-[11px] font-mono text-[#ac8889] pt-1">
+              Created ${escapeHtml(jail.createdAt)} · Source ${escapeHtml(jail.sourceType)}${jail.stackName ? ` · Stack ${escapeHtml(jail.stackName)}` : ''}
+            </div>
+          </div>
+
+          <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 space-y-2">
+            <div class="text-xs font-medium text-[#ac8889]">Bind Target &amp; Access Policy</div>
+            <div class="font-mono text-sm text-[#89ceff] tabular-nums">${escapeHtml(bind.primary)}</div>
+            <div class="text-xs font-mono text-[#e5bdbe]">${escapeHtml(bind.detail)}</div>
+            <div class="text-[11px] font-mono text-[#ac8889] pt-1">
+              Mode: ${escapeHtml(jail.bindMode || 'vnet')} · ${
+                jail.portAuthEnabled
+                  ? `Password protected (${escapeHtml(jail.portAuthUser || 'ops')})`
+                  : 'No port auth'
+              }
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-[#ac8889] mb-2.5">VNET Network Interfaces</h2>
+          <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg divide-y divide-[#5c3f40]/45 font-mono text-xs">
+            ${jail.vnet
+              .map(
+                (n) => `
+              <div class="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="text-[#89ceff] font-medium">${escapeHtml(n.ip)}</span>
+                  <span class="text-[#e5bdbe] ml-2.5">${escapeHtml(n.epairJail)} ↔ ${escapeHtml(n.bridge)}</span>
+                  <span class="text-[#ac8889] ml-2">(${escapeHtml(n.networkName)} · ${escapeHtml(n.subnet)})</span>
+                </div>
+                <span class="${n.internalOnly ? 'text-[#ffb3b6]' : 'text-[#4edea3]'}">${n.internalOnly ? 'Internal-only' : 'NAT Bridge'}</span>
+              </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        ${
+          jail.ports.length > 0
+            ? `
+          <div>
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[#ac8889] mb-2.5">Published Ports &amp; PF Redirection</h2>
+            <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg divide-y divide-[#5c3f40]/45 font-mono text-xs">
+              ${jail.ports
+                .map(
+                  (p) => `
+                <div class="px-5 py-3 flex items-center justify-between gap-2">
+                  <span class="text-[#dfe2ee]">${escapeHtml(p.hostIp)}:${p.hostPort} → ${escapeHtml(jail.vnet[0]?.ip || 'vnet')}:${p.jailPort}</span>
+                  <span class="text-[#89ceff] uppercase">${escapeHtml(p.protocol)}</span>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>`
+            : ''
+        }
+
+        <div>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-[#ac8889] mb-2.5">ZFS Dataset &amp; nullfs Storage</h2>
+          <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 font-mono text-xs space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[#89ceff]">${escapeHtml(jail.zfsDataset)}</span>
+              <span class="text-[#ac8889]">${jail.readOnlyRoot ? 'Read-only root' : 'Read-write root'} · ${(jail.hddUsedGb ?? 0.4).toFixed(1)} / ${jail.hddLimitGb ?? 25} GB quota</span>
+            </div>
+            ${
+              jail.volumes.length > 0
+                ? jail.volumes
+                    .map(
+                      (v) => `
+                  <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[#5c3f40]/55">
+                    <span class="text-[#dfe2ee]">${escapeHtml(v.source)} → ${escapeHtml(v.target)}</span>
+                    <span class="${v.mode === 'ro' ? 'text-[#fbbf24]' : 'text-[#4edea3]'}">${escapeHtml(v.kind)} · ${escapeHtml(v.mode)}</span>
+                  </div>`
+                    )
+                    .join('')
+                : `<div class="text-[#ac8889] pt-2 border-t border-[#5c3f40]/45">No additional nullfs volume mounts attached.</div>`
+            }
+          </div>
+        </div>
+
+        <div>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-[#ac8889] mb-2.5">Supervised Command &amp; Environment</h2>
+          <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 font-mono text-xs space-y-2">
+            <div class="text-[#89ceff]">${escapeHtml(jail.cmd)}</div>
+            <div class="text-[#ac8889]">Workdir ${escapeHtml(jail.workdir)} · User ${escapeHtml(jail.user)} · Restart ${escapeHtml(jail.restartPolicy)}</div>
+            ${Object.entries(jail.env)
+              .map(([k, v]) => `<div class="text-[#dfe2ee]">${escapeHtml(k)}=${escapeHtml(v)}</div>`)
+              .join('')}
+          </div>
+        </div>
+
+        ${
+          siblingJails.length > 0
+            ? `
+          <div>
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[#ac8889] mb-2.5">Other Jails in Stack "${escapeHtml(jail.stackName)}"</h2>
+            <div class="flex flex-wrap gap-2">
+              ${siblingJails
+                .map(
+                  (sib) => `
+                <button data-action="inspect-jail" data-jid="${sib.jid}" data-tab="overview" class="px-3 py-2 rounded-md bg-[#0a0e16] hover:bg-[#1c2028] border border-[#5c3f40] font-mono text-xs text-[#89ceff] inline-flex items-center gap-2 cursor-pointer">
+                  <span>#${sib.jid} ${escapeHtml(sib.name)}</span>
+                  <span class="text-[#ac8889]">${escapeHtml(sib.vnet[0]?.ip || '')}</span>
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>`
+            : ''
+        }
+      </div>
+    `;
+  } else if (ui.activeJailTab === 'logs') {
+    tabBody = `
+      <div class="space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-mono text-[#e5bdbe]">/var/log/${escapeHtml(jail.rcServiceName)}.log</span>
+          <button data-action="copy-text" data-copy="${escapeHtml(jail.logs.join('\n'))}" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 cursor-pointer">
+            ${icon('copy', 'w-3 h-3')} Copy Logs
+          </button>
+        </div>
+        <pre class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 font-mono text-xs text-[#4edea3] overflow-auto max-h-[60vh] whitespace-pre-wrap leading-relaxed">${escapeHtml(jail.logs.join('\n'))}</pre>
+      </div>
+    `;
+  } else if (
+    ui.activeJailTab === 'jailconf' ||
+    ui.activeJailTab === 'rcd' ||
+    ui.activeJailTab === 'fstab'
+  ) {
+    const content =
+      ui.activeJailTab === 'jailconf'
+        ? jail.jailConf
+        : ui.activeJailTab === 'rcd'
+          ? jail.rcScript
+          : jail.fstabConf;
+    const filename =
+      ui.activeJailTab === 'jailconf'
+        ? `/etc/jail.conf.d/${jail.name.replace(/-/g, '_')}.conf`
+        : ui.activeJailTab === 'rcd'
+          ? `/usr/local/etc/rc.d/${jail.rcServiceName}`
+          : `/etc/fstab.${jail.name.replace(/-/g, '_')}`;
+    tabBody = `
+      <div class="space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-mono text-[#89ceff]">${escapeHtml(filename)}</span>
+          <button data-action="copy-text" data-copy="${escapeHtml(content)}" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 cursor-pointer">
+            ${icon('copy', 'w-3 h-3')} Copy File
+          </button>
+        </div>
+        <pre class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 font-mono text-xs text-[#dfe2ee] overflow-auto max-h-[60vh] whitespace-pre leading-relaxed">${escapeHtml(content)}</pre>
+      </div>
+    `;
+  } else if (ui.activeJailTab === 'snapshots') {
+    tabBody = `
+      <div class="space-y-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-mono text-[#89ceff]">${escapeHtml(jail.zfsDataset)}</span>
+          <button data-action="jail-snapshot" data-jid="${jail.jid}" class="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white inline-flex items-center gap-1.5 cursor-pointer">
+            ${icon('camera', 'w-3.5 h-3.5')} Take Snapshot
+          </button>
+        </div>
+        <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg divide-y divide-[#5c3f40]/45">
+          ${
+            jail.snapshots.length === 0
+              ? `<div class="px-5 py-8 text-center text-xs text-[#e5bdbe]">No ZFS snapshots taken yet.</div>`
+              : jail.snapshots
+                  .map(
+                    (s) => `
+                <div class="px-5 py-3.5 flex items-center justify-between gap-2">
+                  <div>
+                    <div class="font-mono text-xs text-[#dfe2ee]">${escapeHtml(s.name)}</div>
+                    <div class="text-[11px] font-mono text-[#ac8889] mt-0.5">${escapeHtml(s.createdAt)} · ${s.sizeMb} MB</div>
+                  </div>
+                  <button data-action="jail-rollback" data-jid="${jail.jid}" data-snap="${escapeHtml(s.name)}" class="px-3 py-1 text-xs font-mono rounded bg-[#262a33] hover:bg-[#31353e] text-[#89ceff] cursor-pointer">
+                    Rollback
+                  </button>
+                </div>`
+                  )
+                  .join('')
+          }
+        </div>
+      </div>
+    `;
+  } else {
+    const inspectJson = JSON.stringify(jail, null, 2);
+    tabBody = `
+      <div class="space-y-3">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-mono text-[#e5bdbe]">Jail JSON Payload</span>
+          <button data-action="copy-text" data-copy="${escapeHtml(inspectJson)}" class="px-2.5 py-1 text-xs rounded bg-[#262a33] hover:bg-[#31353e] text-[#dfe2ee] inline-flex items-center gap-1 cursor-pointer">
+            ${icon('copy', 'w-3 h-3')} Copy JSON
+          </button>
+        </div>
+        <pre class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-5 font-mono text-xs text-[#89ceff] overflow-auto max-h-[60vh] whitespace-pre leading-relaxed">${escapeHtml(inspectJson)}</pre>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="space-y-6" data-testid="jail-detail-page">
+      <!-- Breadcrumb -->
+      <nav aria-label="Breadcrumb" class="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+        <div class="flex items-center gap-2 text-[#ac8889]">
+          <button data-action="nav" data-nav="jails" class="text-[#89ceff] hover:text-[#dfe2ee] inline-flex items-center gap-1.5 cursor-pointer">
+            ${icon('arrowLeft', 'w-3.5 h-3.5')} Containers &amp; Jails
+          </button>
+          <span>${icon('chevronRight', 'w-3.5 h-3.5')}</span>
+          <span class="text-[#dfe2ee]">${escapeHtml(jail.name)}</span>
+          <span class="text-[#ac8889]">#${jail.jid}</span>
+        </div>
+        <span class="text-[11px] px-2 py-0.5 rounded bg-[#181c24] border border-[#5c3f40] text-[#89ceff]">/jails/${jail.jid}${ui.activeJailTab !== 'overview' ? `/${ui.activeJailTab}` : ''}</span>
+      </nav>
+
+      ${
+        ui.justDeployedJid === jail.jid
+          ? `
+        <div role="status" class="px-5 py-3.5 rounded-lg bg-[#4edea3]/10 border border-[#4edea3]/45 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div class="flex items-center gap-2.5 text-[#dfe2ee]">
+            <span class="text-[#4edea3]">${icon('check', 'w-4 h-4')}</span>
+            <span><strong class="text-[#4edea3]">Deployment complete:</strong> <span class="font-mono">${escapeHtml(jail.name)}</span> (#${jail.jid}) is provisioned on <span class="font-mono text-[#89ceff]">${escapeHtml(jail.vnet[0]?.ip || 'VNET')}</span> and FreeBSD disk configs are materialized.</span>
+          </div>
+          <button data-action="dismiss-just-deployed" class="text-[#e5bdbe] hover:text-[#dfe2ee] font-mono text-[11px] cursor-pointer">Dismiss</button>
+        </div>`
+          : ''
+      }
+
+      <!-- Header & Lifecycle Controls -->
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="min-w-0">
+          <div class="flex items-center gap-3 flex-wrap">
+            <h1 class="text-xl font-semibold tracking-tight text-[#dfe2ee]">${escapeHtml(jail.name)}</h1>
+            <span class="font-mono text-xs px-2 py-0.5 rounded bg-[#181c24] border border-[#5c3f40] text-[#ac8889]">JID #${jail.jid}</span>
+            <span class="inline-flex items-center gap-1.5 text-xs font-medium ${stateColor}">
+              <span class="w-2 h-2 rounded-full ${stateDot}"></span>
+              ${escapeHtml(jail.state)}
+            </span>
+          </div>
+          <p class="text-xs font-mono text-[#e5bdbe] mt-1.5">${escapeHtml(jail.hostname)} · ${escapeHtml(jail.originImage)} · ${escapeHtml(jail.zfsDataset)}</p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          ${
+            jail.state !== 'Running'
+              ? `<button data-action="jail-op" data-jid="${jail.jid}" data-op="start" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#4edea3] inline-flex items-center gap-1.5 cursor-pointer">${icon('play', 'w-3.5 h-3.5')} Start</button>`
+              : `<button data-action="jail-op" data-jid="${jail.jid}" data-op="stop" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#dfe2ee] inline-flex items-center gap-1.5 cursor-pointer">${icon('square', 'w-3.5 h-3.5')} Stop</button>`
+          }
+          <button data-action="jail-op" data-jid="${jail.jid}" data-op="restart" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#dfe2ee] inline-flex items-center gap-1.5 cursor-pointer">${icon('refresh', 'w-3.5 h-3.5')} Restart</button>
+          <button data-action="jail-op" data-jid="${jail.jid}" data-op="${jail.state === 'Paused' ? 'resume' : 'pause'}" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#fbbf24] inline-flex items-center gap-1.5 cursor-pointer">${icon('pause', 'w-3.5 h-3.5')} ${jail.state === 'Paused' ? 'Resume' : 'Pause'}</button>
+          <button data-action="open-terminal" data-jid="${jail.jid}" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#89ceff] inline-flex items-center gap-1.5 cursor-pointer">${icon('terminal', 'w-3.5 h-3.5')} jexec Shell</button>
+          <button data-action="jail-duplicate" data-jid="${jail.jid}" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#262a33] border border-[#5c3f40] text-[#e5bdbe] hover:text-[#dfe2ee] inline-flex items-center gap-1.5 cursor-pointer">${icon('clone', 'w-3.5 h-3.5')} Clone</button>
+          <button data-action="jail-op" data-jid="${jail.jid}" data-op="remove" class="px-3 py-2 rounded-md bg-[#181c24] hover:bg-[#93000a]/50 border border-[#5c3f40] text-[#ffb3b6] inline-flex items-center gap-1.5 cursor-pointer">${icon('trash', 'w-3.5 h-3.5')} Destroy</button>
+        </div>
+      </div>
+
+      <!-- Resource Summary Strip -->
+      <div class="bg-[#181c24] border border-[#5c3f40] rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#5c3f40]/45">
+        <div class="px-5 py-4">
+          <div class="text-xs text-[#e5bdbe]">rctl CPU</div>
+          <div class="mt-1.5 font-mono text-lg font-semibold text-[#dfe2ee] tabular-nums">${jail.cpuPct.toFixed(1)}% <span class="text-xs font-normal text-[#ac8889]">/ ${jail.cpuLimitPct}%</span></div>
+        </div>
+        <div class="px-5 py-4">
+          <div class="text-xs text-[#e5bdbe]">Memory Usage</div>
+          <div class="mt-1.5 font-mono text-lg font-semibold text-[#dfe2ee] tabular-nums">${formatMem(jail.memUsedMb)} <span class="text-xs font-normal text-[#ac8889]">/ ${formatMem(jail.memLimitMb)}</span></div>
+        </div>
+        <div class="px-5 py-4">
+          <div class="text-xs text-[#e5bdbe]">ZFS Storage Quota</div>
+          <div class="mt-1.5 font-mono text-lg font-semibold text-[#dfe2ee] tabular-nums">${(jail.hddUsedGb ?? 0.4).toFixed(1)} GB <span class="text-xs font-normal text-[#ac8889]">/ ${jail.hddLimitGb ?? 25} GB</span></div>
+        </div>
+        <div class="px-5 py-4">
+          <div class="text-xs text-[#e5bdbe]">Primary Endpoint</div>
+          <div class="mt-1.5 font-mono text-sm font-semibold text-[#89ceff] tabular-nums truncate">${escapeHtml(bind.primary)}</div>
+          <div class="text-[11px] font-mono text-[#ac8889] truncate mt-0.5">${escapeHtml(jail.vnet[0]?.bridge || 'bridge0')} · ${escapeHtml(jail.vnet[0]?.ip || '-')}</div>
+        </div>
+      </div>
+
+      <!-- Tabbed Workspace -->
+      <section class="bg-[#181c24] border border-[#5c3f40] rounded-lg overflow-hidden">
+        <div class="px-5 border-b border-[#5c3f40]/55 bg-[#1c2028] flex items-center gap-1 overflow-x-auto" role="tablist" aria-label="Jail inspection tabs">
+          ${tabs
+            .map(
+              (t) => `
+            <button
+              role="tab"
+              aria-selected="${ui.activeJailTab === t.id ? 'true' : 'false'}"
+              data-action="jail-detail-tab"
+              data-jid="${jail.jid}"
+              data-tab="${t.id}"
+              class="px-3.5 py-3 text-xs font-mono whitespace-nowrap border-b-2 transition-colors cursor-pointer ${
+                ui.activeJailTab === t.id
+                  ? 'border-[#e11d48] text-[#dfe2ee] font-semibold'
+                  : 'border-transparent text-[#e5bdbe] hover:text-[#dfe2ee]'
+              }"
+            >${escapeHtml(t.label)}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="p-6">
+          ${tabBody}
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 export function renderActiveSection(ui: ClientUIState): string {
   if (!ui.backend) {
     return `
@@ -1828,7 +2206,7 @@ export function renderActiveSection(ui: ClientUIState): string {
     case 'transpiler':
       return renderTranspilerEngine(ui);
     case 'jails':
-      return renderJailsTableSection(ui);
+      return ui.activeJailJid != null ? renderJailDetailView(ui) : renderJailsTableSection(ui);
     case 'stacks':
       return renderStacksView(ui);
     case 'catalog':

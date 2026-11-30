@@ -10,9 +10,32 @@ import type {
   TranspilerMode,
   TranspilerPreset,
 } from '../types/freebsd';
+import type { DeployProgressState } from './deployProgress';
 
 export type OutputTab = 'jailconf' | 'rcd' | 'fstab' | 'pf' | 'zfs';
 export type InspectorTab = 'overview' | 'logs' | 'jailconf' | 'rcd' | 'fstab' | 'snapshots' | 'json';
+
+export interface AddJailFormDraft {
+  name?: string;
+  hostPort?: string;
+  ociSource?: string;
+  dockerImage?: string;
+  dockerTag?: string;
+  dockerPort?: string;
+  originImage?: string;
+  baseTemplate?: string;
+  bridgeIface?: string;
+  cmd?: string;
+  ports?: string;
+  cpuLimitPct?: string;
+  memLimitMb?: string;
+  hddLimitGb?: string;
+  readOnlyRoot?: boolean;
+  bindMode?: string;
+  bindAddress?: string;
+  portAuthEnabled?: boolean;
+  portAuthUser?: string;
+}
 
 export interface TerminalEntry {
   prompt: string;
@@ -125,6 +148,11 @@ export interface ClientUIState {
   watchdogPreviewText: string;
   autoscaleFormTargetType: 'jail' | 'domain';
 
+  // Routed Jail Detail View (/jails/:jid)
+  activeJailJid: number | null;
+  activeJailTab: InspectorTab;
+  justDeployedJid: number | null;
+
   // Drawers & Modals
   inspectorJid: number | null;
   inspectorTab: InspectorTab;
@@ -133,6 +161,8 @@ export interface ClientUIState {
   terminalHistory: TerminalEntry[];
   addJailModalOpen: boolean;
   addJailMode: 'oci' | 'custom' | 'docker-hub';
+  addJailDraft: AddJailFormDraft | null;
+  deployProgress: DeployProgressState | null;
   domainModalOpen: boolean;
   editingDomainId: string | null;
   domainSourceMode: 'existing' | 'oci';

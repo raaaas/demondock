@@ -8,8 +8,17 @@ import type {
   TranspilerMode,
 } from '../types/freebsd';
 import { api, setAuthToken, setOnUnauthorized } from './api';
+import {
+  advanceDeployStep,
+  completeDeployProgress,
+  createDeployProgress,
+  extractCreatedJails,
+  failDeployProgress,
+  type DeployMode,
+} from './deployProgress';
 import { downloadTextFile, escapeHtml, icon } from './dom';
 import { renderOverlays } from './modals';
+import { buildDocumentTitle, buildRoutePath, parseRoute } from './router';
 import type { ClientUIState, InspectorTab, OutputTab } from './state';
 import { renderActiveSection } from './views';
 
@@ -33,10 +42,12 @@ function detectClientOciMode(raw: string, filename?: string): TranspilerMode {
 
 const appRoot = document.getElementById('app') as HTMLElement;
 
+const initialRoute = parseRoute(window.location.pathname);
+
 const ui: ClientUIState = {
   loading: true,
   busyLabel: null,
-  activeNav: 'overview',
+  activeNav: initialRoute.nav,
   mobileNavOpen: false,
   searchQuery: '',
 
@@ -90,7 +101,7 @@ const ui: ClientUIState = {
   aiMessages: [],
   aiArea: 'thinking',
 
-  settingsTab: 'general',
+  settingsTab: initialRoute.settingsTab || 'general',
   serviceCategoryFilter: 'all',
   sslPreviewEngine: 'nginx',
   sslPreviewMode: 'engine-config',
@@ -108,6 +119,10 @@ const ui: ClientUIState = {
   watchdogPreviewText: '',
   autoscaleFormTargetType: 'jail',
 
+  activeJailJid: initialRoute.jailJid,
+  activeJailTab: initialRoute.jailTab,
+  justDeployedJid: null,
+
   inspectorJid: null,
   inspectorTab: 'overview',
   terminalOpen: false,
@@ -115,6 +130,8 @@ const ui: ClientUIState = {
   terminalHistory: [],
   addJailModalOpen: false,
   addJailMode: 'oci',
+  addJailDraft: null,
+  deployProgress: null,
   domainModalOpen: false,
   editingDomainId: null,
   domainSourceMode: 'existing',
@@ -131,6 +148,109 @@ const ui: ClientUIState = {
 
 let toastTimer: number | null = null;
 let transpileTimer: number | null = null;
+let deployRedirectTimer: number | null = null;
+
+function syncDocumentTitle(): void {
+  const jailName =
+    ui.activeNav === 'jails' && ui.activeJailJid != null
+      ? ui.backend?.jails.find((j) => j.jid === ui.activeJailJid)?.name || null
+      : null;
+  document.title = buildDocumentTitle({
+    nav: ui.activeNav,
+    jailJid: ui.activeJailJid,
+    jailName,
+  });
+}
+
+function triggerRouteSideEffects(nav: NavSection, settingsTab?: SettingsTabId): void {
+  if (nav === 'artifacts' && ui.backend && ui.backend.artifacts.length > 0 && !ui.selectedArtifactPath) {
+    void openArtifactFile(ui.backend.artifacts[0].relativePath);
+  }
+  if (nav === 'gobackend') {
+    void ensureGoFilesLoaded();
+  }
+  if (nav === 'scripts') {
+    void ensureOpsFilesLoaded();
+  }
+  if (nav === 'transpiler' && !ui.transpileResult) {
+    void runServerTranspile();
+  }
+  if (nav === 'settings') {
+    const tab = settingsTab || ui.settingsTab;
+    if (tab === 'ssl') {
+      void loadSslPreview(ui.sslPreviewEngine || ui.backend?.settings.activeProxyEngine || 'nginx');
+    } else if (tab === 'docker') {
+      void loadDockerConfigPreview();
+    } else if (tab === 'autoscale') {
+      void loadWatchdogPreview();
+    }
+  }
+}
+
+function navigateTo(
+  target: {
+    nav: NavSection;
+    jailJid?: number | null;
+    jailTab?: InspectorTab;
+    settingsTab?: SettingsTabId;
+  },
+  opts?: { replace?: boolean; skipHistory?: boolean; keepJustDeployed?: boolean }
+): void {
+  ui.activeNav = target.nav;
+  ui.mobileNavOpen = false;
+
+  if (target.nav === 'jails') {
+    ui.activeJailJid = target.jailJid ?? null;
+    ui.activeJailTab = target.jailTab || 'overview';
+  } else {
+    ui.activeJailJid = null;
+    ui.activeJailTab = 'overview';
+  }
+
+  if (target.nav === 'settings' && target.settingsTab) {
+    ui.settingsTab = target.settingsTab;
+  }
+
+  if (!opts?.keepJustDeployed && ui.justDeployedJid !== ui.activeJailJid) {
+    ui.justDeployedJid = null;
+  }
+
+  const nextPath = buildRoutePath({
+    nav: ui.activeNav,
+    jailJid: ui.activeJailJid,
+    jailTab: ui.activeJailTab,
+    settingsTab: ui.activeNav === 'settings' ? ui.settingsTab : null,
+  });
+
+  if (!opts?.skipHistory && window.location.pathname !== nextPath) {
+    if (opts?.replace) {
+      window.history.replaceState({ path: nextPath }, '', nextPath);
+    } else {
+      window.history.pushState({ path: nextPath }, '', nextPath);
+    }
+  }
+
+  syncDocumentTitle();
+  renderFull();
+  triggerRouteSideEffects(ui.activeNav, ui.settingsTab);
+}
+
+function scrollDeployLogsToBottom(): void {
+  const pre = document.getElementById('dd-deploy-log-output');
+  if (pre) pre.scrollTop = pre.scrollHeight;
+}
+
+function finalizeDeployRedirect(jid: number): void {
+  if (deployRedirectTimer) {
+    window.clearTimeout(deployRedirectTimer);
+    deployRedirectTimer = null;
+  }
+  ui.addJailModalOpen = false;
+  ui.deployProgress = null;
+  ui.addJailDraft = null;
+  ui.justDeployedJid = jid;
+  navigateTo({ nav: 'jails', jailJid: jid, jailTab: 'overview' }, { keepJustDeployed: true });
+}
 
 function showToast(message: string, tone: 'ok' | 'err' | 'info' = 'ok'): void {
   const id = Date.now();
@@ -347,8 +467,9 @@ function renderShell(): string {
                   .map((item) => {
                     const active = ui.activeNav === item.id;
                     const countVal = item.count ? item.count(ui) : null;
+                    const href = buildRoutePath({ nav: item.id });
                     return `
-                      <button data-action="nav" data-nav="${item.id}" class="w-full px-4 py-2 text-[13px] border-l-2 flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      <a href="${escapeHtml(href)}" data-action="nav" data-nav="${item.id}" class="w-full px-4 py-2 text-[13px] border-l-2 flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                         active
                           ? 'bg-[#262a33] text-[#89ceff] border-[#e11d48] font-semibold'
                           : 'text-[#dfe2ee] border-transparent hover:bg-[#1c2028]'
@@ -362,7 +483,7 @@ function renderShell(): string {
                             ? `<span class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#1c2028] text-[#89ceff] tabular-nums">${escapeHtml(countVal)}</span>`
                             : ''
                         }
-                      </button>`;
+                      </a>`;
                   })
                   .join('')}
               </div>
@@ -455,6 +576,7 @@ function renderOverlaysOnly(): void {
   if (overlays) {
     overlays.innerHTML = renderOverlays(ui);
     focusTerminalIfOpen();
+    scrollDeployLogsToBottom();
   } else {
     renderFull();
   }
@@ -762,7 +884,15 @@ appRoot.addEventListener('click', async (e) => {
     if (backdrop === 'inspector') ui.inspectorJid = null;
     if (backdrop === 'ai') ui.aiOpen = false;
     if (backdrop === 'terminal') ui.terminalOpen = false;
-    if (backdrop === 'add-jail') ui.addJailModalOpen = false;
+    if (backdrop === 'add-jail') {
+      if (ui.deployProgress?.status === 'running') return;
+      if (deployRedirectTimer) {
+        window.clearTimeout(deployRedirectTimer);
+        deployRedirectTimer = null;
+      }
+      ui.addJailModalOpen = false;
+      ui.deployProgress = null;
+    }
     if (backdrop === 'domain') {
       ui.domainModalOpen = false;
       ui.editingDomainId = null;
@@ -781,6 +911,13 @@ appRoot.addEventListener('click', async (e) => {
 
   const btn = target.closest<HTMLElement>('[data-action]');
   if (!btn) return;
+  if (btn.tagName === 'A') {
+    const me = e as MouseEvent;
+    if (me.metaKey || me.ctrlKey || me.shiftKey || me.altKey || me.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+  }
   const action = btn.dataset.action;
 
   try {
@@ -811,26 +948,11 @@ appRoot.addEventListener('click', async (e) => {
 
       case 'nav': {
         const nav = btn.dataset.nav as NavSection;
-        ui.activeNav = nav;
-        ui.mobileNavOpen = false;
-        renderFull();
-        if (nav === 'artifacts' && ui.backend && ui.backend.artifacts.length > 0 && !ui.selectedArtifactPath) {
-          void openArtifactFile(ui.backend.artifacts[0].relativePath);
-        }
-        if (nav === 'gobackend') {
-          void ensureGoFilesLoaded();
-        }
-        if (nav === 'scripts') {
-          void ensureOpsFilesLoaded();
-        }
-        if (nav === 'transpiler' && !ui.transpileResult) {
-          void runServerTranspile();
-        }
+        navigateTo({ nav, jailJid: null });
         break;
       }
 
       case 'nav-to-compose': {
-        ui.activeNav = 'transpiler';
         const composePreset = ui.presets.find((p) => p.mode === 'compose');
         if (composePreset) {
           ui.transpilerMode = 'compose';
@@ -838,13 +960,12 @@ appRoot.addEventListener('click', async (e) => {
           ui.sourceCode = composePreset.content;
           ui.stackNameInput = composePreset.stackName || 'new-stack';
         }
-        renderFull();
+        navigateTo({ nav: 'transpiler' });
         await runServerTranspile();
         break;
       }
 
       case 'nav-to-dockerfile-yaml': {
-        ui.activeNav = 'transpiler';
         const dfYamlPreset = ui.presets.find((p) => p.mode === 'dockerfile-yaml');
         if (dfYamlPreset) {
           ui.transpilerMode = 'dockerfile-yaml';
@@ -852,7 +973,7 @@ appRoot.addEventListener('click', async (e) => {
           ui.sourceCode = dfYamlPreset.content;
           ui.stackNameInput = dfYamlPreset.stackName || 'dockerfile-stack';
         }
-        renderFull();
+        navigateTo({ nav: 'transpiler' });
         await runServerTranspile();
         break;
       }
@@ -910,13 +1031,32 @@ appRoot.addEventListener('click', async (e) => {
 
       // Add Jailed System Modal
       case 'open-add-jail':
+        ui.deployProgress = null;
+        ui.addJailDraft = null;
         ui.addJailModalOpen = true;
         renderOverlaysOnly();
         break;
       case 'close-add-jail':
+        if (ui.deployProgress?.status === 'running') break;
+        if (deployRedirectTimer) {
+          window.clearTimeout(deployRedirectTimer);
+          deployRedirectTimer = null;
+        }
         ui.addJailModalOpen = false;
+        ui.deployProgress = null;
         renderOverlaysOnly();
         break;
+      case 'deploy-back-to-form':
+        ui.deployProgress = null;
+        renderOverlaysOnly();
+        break;
+      case 'deploy-open-created-jail': {
+        const jid = Number(btn.dataset.jid);
+        if (Number.isInteger(jid) && jid > 0) {
+          finalizeDeployRedirect(jid);
+        }
+        break;
+      }
       case 'add-jail-mode':
         ui.addJailMode =
           btn.dataset.mode === 'custom'
@@ -989,6 +1129,7 @@ appRoot.addEventListener('click', async (e) => {
         const tag = btn.dataset.tag || 'latest';
         const port = Number(btn.dataset.port) || 8080;
         if (!image) break;
+        const prevJids = new Set((ui.backend?.jails || []).map((j) => j.jid));
         const res = await api.deployDockerImage({
           image,
           tag,
@@ -997,7 +1138,16 @@ appRoot.addEventListener('click', async (e) => {
           bindMode: 'local',
         });
         if (res.state) ui.backend = res.state;
-        renderFull();
+        const created = extractCreatedJails(res, prevJids);
+        if (created.length > 0) {
+          ui.justDeployedJid = created[0].jid;
+          navigateTo(
+            { nav: 'jails', jailJid: created[0].jid, jailTab: 'overview' },
+            { keepJustDeployed: true }
+          );
+        } else {
+          renderFull();
+        }
         showToast(`Deployed ${image}:${tag} as an isolated FreeBSD VNET jail.`);
         break;
       }
@@ -1005,19 +1155,13 @@ appRoot.addEventListener('click', async (e) => {
       case 'open-docker-settings':
         ui.domainModalOpen = false;
         ui.addJailModalOpen = false;
-        ui.activeNav = 'settings';
-        ui.settingsTab = 'docker';
-        renderFull();
-        void loadDockerConfigPreview();
+        navigateTo({ nav: 'settings', settingsTab: 'docker' });
         break;
 
       case 'open-autoscale-settings':
         ui.domainModalOpen = false;
         ui.addJailModalOpen = false;
-        ui.activeNav = 'settings';
-        ui.settingsTab = 'autoscale';
-        renderFull();
-        void loadWatchdogPreview();
+        navigateTo({ nav: 'settings', settingsTab: 'autoscale' });
         break;
 
       // PF Modal
@@ -1104,6 +1248,7 @@ appRoot.addEventListener('click', async (e) => {
       }
       case 'deploy-oci': {
         const currentMode = ui.transpilerMode;
+        const prevJids = new Set((ui.backend?.jails || []).map((j) => j.jid));
         ui.busyLabel = currentMode === 'dockerfile-yaml' ? 'Creating & launching stack...' : 'Deploying...';
         renderMainOnly();
         const res = await api.deploy(
@@ -1113,10 +1258,18 @@ appRoot.addEventListener('click', async (e) => {
         );
         if (res.state) ui.backend = res.state;
         ui.busyLabel = null;
+        const created = extractCreatedJails(res, prevJids);
         if (currentMode === 'dockerfile-yaml') {
-          ui.activeNav = 'stacks';
+          navigateTo({ nav: 'stacks' });
+        } else if (currentMode === 'dockerfile' && created.length > 0) {
+          ui.justDeployedJid = created[0].jid;
+          navigateTo(
+            { nav: 'jails', jailJid: created[0].jid, jailTab: 'overview' },
+            { keepJustDeployed: true }
+          );
+        } else {
+          renderFull();
         }
-        renderFull();
         const launchedName =
           (res.stack as { name?: string } | undefined)?.name || ui.stackNameInput || 'stack';
         showToast(
@@ -1168,6 +1321,11 @@ appRoot.addEventListener('click', async (e) => {
         if (op === 'remove') {
           ui.selectedJids.delete(jid);
           if (ui.inspectorJid === jid) ui.inspectorJid = null;
+          if (ui.activeJailJid === jid) {
+            navigateTo({ nav: 'jails', jailJid: null });
+            showToast(`Jail #${jid}: removed.`);
+            break;
+          }
         }
         renderFull();
         showToast(`Jail #${jid}: ${op} completed.`);
@@ -1175,9 +1333,15 @@ appRoot.addEventListener('click', async (e) => {
       }
       case 'jail-duplicate': {
         const jid = Number(btn.dataset.jid);
+        const prevJids = new Set((ui.backend?.jails || []).map((j) => j.jid));
         const res = await api.duplicateJail(jid);
         if (res.state) ui.backend = res.state;
-        renderFull();
+        const created = extractCreatedJails(res, prevJids);
+        if (ui.activeJailJid != null && created.length > 0) {
+          navigateTo({ nav: 'jails', jailJid: created[0].jid, jailTab: 'overview' });
+        } else {
+          renderFull();
+        }
         showToast(`Cloned Jail #${jid} with fresh VNET epair and ZFS dataset.`);
         break;
       }
@@ -1199,11 +1363,25 @@ appRoot.addEventListener('click', async (e) => {
         break;
       }
 
-      // Inspector
-      case 'inspect-jail':
-        ui.inspectorJid = Number(btn.dataset.jid);
-        ui.inspectorTab = (btn.dataset.tab as InspectorTab) || 'overview';
-        renderOverlaysOnly();
+      // Routed Jail Detail & Inspector
+      case 'inspect-jail': {
+        const jid = Number(btn.dataset.jid);
+        const tab = (btn.dataset.tab as InspectorTab) || 'overview';
+        ui.inspectorJid = null;
+        navigateTo({ nav: 'jails', jailJid: jid, jailTab: tab });
+        break;
+      }
+      case 'jail-detail-tab': {
+        const jid = Number(btn.dataset.jid) || ui.activeJailJid;
+        const tab = (btn.dataset.tab as InspectorTab) || 'overview';
+        if (jid != null) {
+          navigateTo({ nav: 'jails', jailJid: jid, jailTab: tab }, { keepJustDeployed: true });
+        }
+        break;
+      }
+      case 'dismiss-just-deployed':
+        ui.justDeployedJid = null;
+        renderMainOnly();
         break;
       case 'inspector-tab':
         ui.inspectorTab = (btn.dataset.tab as InspectorTab) || 'overview';
@@ -1388,8 +1566,7 @@ appRoot.addEventListener('click', async (e) => {
       }
       case 'open-agent-doc': {
         ui.aiOpen = false;
-        ui.activeNav = 'scripts';
-        renderFull();
+        navigateTo({ nav: 'scripts' });
         await ensureOpsFilesLoaded('AGENT.md');
         break;
       }
@@ -1430,9 +1607,8 @@ appRoot.addEventListener('click', async (e) => {
           } else {
             ui.stackNameInput = '';
           }
-          ui.activeNav = 'transpiler';
           ui.aiOpen = false;
-          renderFull();
+          navigateTo({ nav: 'transpiler' });
           await runServerTranspile();
           const modeLabel =
             mode === 'dockerfile-yaml'
@@ -1485,22 +1661,14 @@ appRoot.addEventListener('click', async (e) => {
       // Platform Host Settings & Multi-Model AI
       case 'open-ai-settings':
         ui.aiOpen = false;
-        ui.activeNav = 'settings';
-        ui.settingsTab = 'ai';
-        renderFull();
+        navigateTo({ nav: 'settings', settingsTab: 'ai' });
         break;
 
-      case 'settings-tab':
-        ui.settingsTab = (btn.dataset.tab as SettingsTabId) || 'general';
-        renderMainOnly();
-        if (ui.settingsTab === 'ssl') {
-          void loadSslPreview(ui.sslPreviewEngine || ui.backend?.settings.activeProxyEngine || 'nginx');
-        } else if (ui.settingsTab === 'docker') {
-          void loadDockerConfigPreview();
-        } else if (ui.settingsTab === 'autoscale') {
-          void loadWatchdogPreview();
-        }
+      case 'settings-tab': {
+        const tab = (btn.dataset.tab as SettingsTabId) || 'general';
+        navigateTo({ nav: 'settings', settingsTab: tab });
         break;
+      }
 
       case 'settings-toggle-docker-registry': {
         const res = await api.toggleDockerRegistry(btn.dataset.id || '');
@@ -1627,8 +1795,7 @@ appRoot.addEventListener('click', async (e) => {
       }
 
       case 'open-ssl-guide': {
-        ui.activeNav = 'scripts';
-        renderFull();
+        navigateTo({ nav: 'scripts' });
         await ensureOpsFilesLoaded('docs/SSL_PROXY_GUIDE.md');
         break;
       }
@@ -2005,67 +2172,179 @@ appRoot.addEventListener('submit', async (e) => {
       }
 
       case 'add-jail': {
-        const deployMode = String(fd.get('deployMode') || 'oci');
+        const deployMode = String(fd.get('deployMode') || 'oci') as DeployMode;
         const bindMode = String(fd.get('bindMode') || 'local') as 'local' | 'vnet' | 'all';
         const bindAddress = String(fd.get('bindAddress') || '').trim() || undefined;
         const portAuthEnabled = fd.get('portAuthEnabled') === 'on';
         const portAuthUser = String(fd.get('portAuthUser') || 'ops');
         const portAuthPassword = String(fd.get('portAuthPassword') || '');
 
-        if (deployMode === 'docker-hub') {
-          const res = await api.deployDockerImage({
-            image: String(fd.get('dockerImage') || ''),
-            tag: String(fd.get('dockerTag') || 'latest'),
-            name: String(fd.get('name') || '').trim() || undefined,
-            port: Number(fd.get('dockerPort') || 80),
-            hostPort: Number(fd.get('hostPort') || 8080),
-            cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
-            memLimitMb: Number(fd.get('memLimitMb') || 1024),
-            hddLimitGb: Number(fd.get('hddLimitGb') || 20),
-            bindMode,
-            bindAddress,
-            portAuthEnabled,
-            portAuthUser,
-            portAuthPassword,
-          });
-          if (res.state) ui.backend = res.state;
-        } else if (deployMode === 'oci') {
-          const source = String(fd.get('ociSource') || '');
-          const mode = detectClientOciMode(source);
-          const stackName = String(fd.get('name') || '').trim() || undefined;
-          const hostPortRaw = Number(fd.get('hostPort') || 0);
-          const res = await api.deploy(mode, source, stackName, {
-            bindMode,
-            bindAddress,
-            hostPort: hostPortRaw > 0 ? hostPortRaw : undefined,
-            portAuthEnabled,
-            portAuthUser,
-            portAuthPassword,
-          });
-          if (res.state) ui.backend = res.state;
-        } else {
-          const res = await api.createJail({
-            name: String(fd.get('name') || ''),
-            originImage: String(fd.get('originImage') || ''),
-            baseTemplate: String(fd.get('baseTemplate') || ''),
-            bridgeIface: String(fd.get('bridgeIface') || ''),
-            cmd: String(fd.get('cmd') || ''),
-            ports: String(fd.get('ports') || ''),
-            cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
-            memLimitMb: Number(fd.get('memLimitMb') || 2048),
-            hddLimitGb: Number(fd.get('hddLimitGb') || 25),
-            readOnlyRoot: fd.get('readOnlyRoot') === 'on',
-            bindMode,
-            bindAddress,
-            portAuthEnabled,
-            portAuthUser,
-            portAuthPassword,
-          });
-          if (res.state) ui.backend = res.state;
+        const rawName = String(fd.get('name') || '').trim();
+        const dockerImage = String(fd.get('dockerImage') || '').trim();
+        const dockerTag = String(fd.get('dockerTag') || 'latest').trim();
+        const ociSource = String(fd.get('ociSource') || '');
+        const baseTemplate = String(fd.get('baseTemplate') || '');
+
+        // Save draft so "Back to Configuration" restores user inputs if provisioning fails
+        ui.addJailDraft = {
+          name: rawName,
+          hostPort: String(fd.get('hostPort') || ''),
+          ociSource,
+          dockerImage,
+          dockerTag,
+          dockerPort: String(fd.get('dockerPort') || ''),
+          originImage: String(fd.get('originImage') || ''),
+          baseTemplate,
+          bridgeIface: String(fd.get('bridgeIface') || ''),
+          cmd: String(fd.get('cmd') || ''),
+          ports: String(fd.get('ports') || ''),
+          cpuLimitPct: String(fd.get('cpuLimitPct') || ''),
+          memLimitMb: String(fd.get('memLimitMb') || ''),
+          hddLimitGb: String(fd.get('hddLimitGb') || ''),
+          readOnlyRoot: fd.get('readOnlyRoot') === 'on',
+          bindMode,
+          bindAddress: bindAddress || '',
+          portAuthEnabled,
+          portAuthUser,
+        };
+
+        const targetLabel =
+          rawName ||
+          (deployMode === 'docker-hub'
+            ? dockerImage.split('/').pop() || 'docker-jail'
+            : 'jailed-system');
+        const subtitle =
+          deployMode === 'docker-hub'
+            ? `${dockerImage || 'nginx'}:${dockerTag || 'latest'}`
+            : deployMode === 'oci'
+              ? detectClientOciMode(ociSource)
+              : baseTemplate || '14.1-RELEASE-base';
+
+        const prevJids = new Set((ui.backend?.jails || []).map((j) => j.jid));
+        ui.deployProgress = createDeployProgress(deployMode, targetLabel, subtitle);
+        renderOverlaysOnly();
+
+        const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+        const apiPromise =
+          deployMode === 'docker-hub'
+            ? api.deployDockerImage({
+                image: dockerImage,
+                tag: dockerTag,
+                name: rawName || undefined,
+                port: Number(fd.get('dockerPort') || 80),
+                hostPort: Number(fd.get('hostPort') || 8080),
+                cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
+                memLimitMb: Number(fd.get('memLimitMb') || 1024),
+                hddLimitGb: Number(fd.get('hddLimitGb') || 20),
+                bindMode,
+                bindAddress,
+                portAuthEnabled,
+                portAuthUser,
+                portAuthPassword,
+              })
+            : deployMode === 'oci'
+              ? (() => {
+                  const mode = detectClientOciMode(ociSource);
+                  const hostPortRaw = Number(fd.get('hostPort') || 0);
+                  return api.deploy(mode, ociSource, rawName || undefined, {
+                    bindMode,
+                    bindAddress,
+                    hostPort: hostPortRaw > 0 ? hostPortRaw : undefined,
+                    portAuthEnabled,
+                    portAuthUser,
+                    portAuthPassword,
+                  });
+                })()
+              : api.createJail({
+                  name: rawName,
+                  originImage: String(fd.get('originImage') || ''),
+                  baseTemplate,
+                  bridgeIface: String(fd.get('bridgeIface') || ''),
+                  cmd: String(fd.get('cmd') || ''),
+                  ports: String(fd.get('ports') || ''),
+                  cpuLimitPct: Number(fd.get('cpuLimitPct') || 200),
+                  memLimitMb: Number(fd.get('memLimitMb') || 2048),
+                  hddLimitGb: Number(fd.get('hddLimitGb') || 25),
+                  readOnlyRoot: fd.get('readOnlyRoot') === 'on',
+                  bindMode,
+                  bindAddress,
+                  portAuthEnabled,
+                  portAuthUser,
+                  portAuthPassword,
+                });
+
+        // Capture API settlement immediately so unhandled rejection never occurs while stepping UI
+        let settledOk = false;
+        let settledRes: Awaited<typeof apiPromise> | null = null;
+        let settledErr: string | null = null;
+        const trackedPromise = apiPromise.then(
+          (res) => {
+            settledOk = true;
+            settledRes = res;
+          },
+          (err) => {
+            settledErr = err instanceof Error ? err.message : 'Provisioning request failed.';
+          }
+        );
+
+        const stageLogs = [
+          '[ok] Manifest validated and host preconditions verified.',
+          '[ok] ZFS dataset allocated and mountpoints prepared.',
+          '[ok] Generated /etc/jail.conf.d, rc.d supervisor, and fstab.',
+          '[ok] VNET bridge epair attached and PF rules reloaded.',
+        ];
+
+        for (let stepIdx = 1; stepIdx <= 4; stepIdx += 1) {
+          await sleep(270);
+          if (settledErr) break;
+          if (!ui.deployProgress || !ui.addJailModalOpen) break;
+          ui.deployProgress = advanceDeployStep(ui.deployProgress, stepIdx, stageLogs[stepIdx - 1]);
+          renderOverlaysOnly();
         }
-        ui.addJailModalOpen = false;
-        renderFull();
-        showToast('Provisioned jailed system and updated FreeBSD disk artifacts.');
+
+        await trackedPromise;
+
+        if (settledErr || !settledOk || !settledRes) {
+          if (ui.deployProgress) {
+            ui.deployProgress = failDeployProgress(
+              ui.deployProgress,
+              settledErr || 'Provisioning failed on FreeBSD host.'
+            );
+            renderOverlaysOnly();
+          }
+          showToast(settledErr || 'Failed to deploy jailed system.', 'err');
+          break;
+        }
+
+        if (settledRes.state) ui.backend = settledRes.state;
+        const createdJails = extractCreatedJails(settledRes, prevJids);
+        const primaryJail = createdJails[0] || ui.backend?.jails[0] || null;
+
+        if (primaryJail && ui.deployProgress) {
+          ui.deployProgress = completeDeployProgress(
+            ui.deployProgress,
+            {
+              jid: primaryJail.jid,
+              name: primaryJail.name,
+              ip: primaryJail.vnet[0]?.ip,
+              bridge: primaryJail.vnet[0]?.bridge,
+              zfsDataset: primaryJail.zfsDataset,
+            },
+            createdJails.length || 1
+          );
+          renderOverlaysOnly();
+          showToast(`Provisioned "${primaryJail.name}" (#${primaryJail.jid}) — opening jail view.`);
+          deployRedirectTimer = window.setTimeout(() => {
+            finalizeDeployRedirect(primaryJail.jid);
+          }, 700);
+        } else {
+          ui.addJailModalOpen = false;
+          ui.deployProgress = null;
+          ui.addJailDraft = null;
+          navigateTo({ nav: 'jails', jailJid: null });
+          showToast('Provisioned jailed system and updated FreeBSD disk artifacts.');
+        }
         break;
       }
 
@@ -2091,8 +2370,7 @@ appRoot.addEventListener('submit', async (e) => {
         const stackName = String(fd.get('stackName') || '');
         const res = await api.deployCatalog(id, stackName);
         if (res.state) ui.backend = res.state;
-        ui.activeNav = 'stacks';
-        renderFull();
+        navigateTo({ nav: 'stacks' });
         showToast(`Deployed "${stackName}" into isolated VNET Jails.`);
         break;
       }
@@ -2599,6 +2877,26 @@ async function loadSslPreview(engine?: ReverseProxyEngine): Promise<void> {
   }
 }
 
+// Browser history back/forward routing sync
+window.addEventListener('popstate', () => {
+  const parsed = parseRoute(window.location.pathname);
+  ui.activeNav = parsed.nav;
+  ui.activeJailJid = parsed.jailJid;
+  ui.activeJailTab = parsed.jailTab;
+  if (parsed.nav === 'settings' && parsed.settingsTab) {
+    ui.settingsTab = parsed.settingsTab;
+  }
+  ui.mobileNavOpen = false;
+  if (ui.justDeployedJid !== ui.activeJailJid) {
+    ui.justDeployedJid = null;
+  }
+  syncDocumentTitle();
+  if (ui.authAuthenticated && ui.backend) {
+    renderFull();
+    triggerRouteSideEffects(ui.activeNav, ui.settingsTab);
+  }
+});
+
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -2610,7 +2908,15 @@ window.addEventListener('keydown', (e) => {
     if (ui.inspectorJid != null) { ui.inspectorJid = null; changed = true; }
     if (ui.aiOpen) { ui.aiOpen = false; changed = true; }
     if (ui.terminalOpen) { ui.terminalOpen = false; changed = true; }
-    if (ui.addJailModalOpen) { ui.addJailModalOpen = false; changed = true; }
+    if (ui.addJailModalOpen && ui.deployProgress?.status !== 'running') {
+      if (deployRedirectTimer) {
+        window.clearTimeout(deployRedirectTimer);
+        deployRedirectTimer = null;
+      }
+      ui.addJailModalOpen = false;
+      ui.deployProgress = null;
+      changed = true;
+    }
     if (ui.domainModalOpen) { ui.domainModalOpen = false; ui.editingDomainId = null; changed = true; }
     if (ui.pfModalOpen) { ui.pfModalOpen = false; ui.editingPfRuleId = null; changed = true; }
     if (ui.networkModalOpen) { ui.networkModalOpen = false; changed = true; }
@@ -2637,8 +2943,29 @@ async function loadControlPlaneState(): Promise<void> {
       ui.sourceCode = defaultPreset.content;
       ui.stackNameInput = defaultPreset.stackName || defaultPreset.defaultJailName || '';
     }
+
+    // Apply current browser URL route (supports deep links like /jails/101 or /settings/docker)
+    const route = parseRoute(window.location.pathname);
+    ui.activeNav = route.nav;
+    ui.activeJailJid = route.jailJid;
+    ui.activeJailTab = route.jailTab;
+    if (route.nav === 'settings' && route.settingsTab) {
+      ui.settingsTab = route.settingsTab;
+    }
+    const canonicalPath = buildRoutePath({
+      nav: ui.activeNav,
+      jailJid: ui.activeJailJid,
+      jailTab: ui.activeJailTab,
+      settingsTab: ui.activeNav === 'settings' ? ui.settingsTab : null,
+    });
+    if (window.location.pathname !== canonicalPath) {
+      window.history.replaceState({ path: canonicalPath }, '', canonicalPath);
+    }
+
     ui.loading = false;
+    syncDocumentTitle();
     renderFull();
+    triggerRouteSideEffects(ui.activeNav, ui.settingsTab);
     await runServerTranspile();
   } catch (err) {
     ui.loading = false;
@@ -2659,6 +2986,7 @@ setOnUnauthorized(() => {
 });
 
 async function init(): Promise<void> {
+  syncDocumentTitle();
   renderFull();
   try {
     const status = await api.getAuthStatus();

@@ -148,25 +148,220 @@ function renderDomainModal(ui: ClientUIState): string {
 
 // ==================== ADD JAILED SYSTEM MODAL (DOCKERFILE OR CUSTOM + BIND IP/LOCAL + PORT PASSWORD) ====================
 
+function renderAddJailProgressBody(ui: ClientUIState): string {
+  const dp = ui.deployProgress!;
+  const isRunning = dp.status === 'running';
+  const isCompleted = dp.status === 'completed';
+  const isFailed = dp.status === 'failed';
+
+  const modeBadge =
+    dp.mode === 'docker-hub'
+      ? 'Docker Hub OCI'
+      : dp.mode === 'oci'
+        ? 'Dockerfile / YAML'
+        : 'Custom FreeBSD Jail';
+
+  const statusHeadline = isRunning
+    ? 'Provisioning FreeBSD VNET Jail...'
+    : isCompleted
+      ? `Jail #${dp.createdJailJid} Provisioned — Redirecting...`
+      : 'Deployment Failed';
+
+  const statusColor = isRunning
+    ? 'text-[#89ceff]'
+    : isCompleted
+      ? 'text-[#4edea3]'
+      : 'text-[#ffb3b6]';
+
+  const barColor = isFailed
+    ? 'bg-[#e11d48]'
+    : isCompleted
+      ? 'bg-[#4edea3]'
+      : 'bg-[#89ceff]';
+
+  return `
+    <div class="p-6 overflow-y-auto space-y-5 text-xs" data-testid="deploy-progress-panel">
+      <!-- Top Summary & Animated Progress Bar -->
+      <div class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-4 space-y-3">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-9 h-9 rounded-md border flex items-center justify-center shrink-0 ${
+              isRunning
+                ? 'bg-[#181c24] border-[#89ceff]/50 text-[#89ceff]'
+                : isCompleted
+                  ? 'bg-[#4edea3]/10 border-[#4edea3]/50 text-[#4edea3]'
+                  : 'bg-[#e11d48]/15 border-[#e11d48]/60 text-[#ffb3b6]'
+            }">
+              ${
+                isRunning
+                  ? `<svg class="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="12" cy="12" r="9" class="opacity-25"></circle><path d="M21 12a9 9 0 0 0-9-9" stroke-linecap="round"></path></svg>`
+                  : isCompleted
+                    ? icon('check', 'w-4 h-4')
+                    : icon('alert', 'w-4 h-4')
+              }
+            </div>
+            <div class="min-w-0">
+              <div class="font-semibold text-sm ${statusColor} truncate">${escapeHtml(statusHeadline)}</div>
+              <div class="font-mono text-[11px] text-[#e5bdbe] mt-0.5 truncate">
+                ${escapeHtml(dp.createdJailName || dp.targetName)} · ${escapeHtml(modeBadge)}${dp.subtitle ? ` · ${escapeHtml(dp.subtitle)}` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="font-mono text-sm font-semibold tabular-nums shrink-0 ${statusColor}">${dp.percent}%</div>
+        </div>
+
+        <div
+          role="progressbar"
+          aria-label="Jailed system deployment progress"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="${dp.percent}"
+          class="w-full h-2 rounded-full bg-[#181c24] border border-[#5c3f40]/60 overflow-hidden"
+        >
+          <div class="h-full ${barColor} transition-all duration-300 ease-out" style="width: ${dp.percent}%"></div>
+        </div>
+      </div>
+
+      ${
+        isFailed && dp.error
+          ? `
+        <div role="alert" class="px-4 py-3 rounded-md bg-[#93000a]/35 border border-[#e11d48]/70 text-[#ffb3b6] flex items-start gap-2.5">
+          <span class="mt-0.5 shrink-0">${icon('alert', 'w-4 h-4')}</span>
+          <div class="min-w-0">
+            <div class="font-semibold text-[#dfe2ee]">Provisioning stopped with an error</div>
+            <div class="font-mono text-[11px] mt-1 break-words">${escapeHtml(dp.error)}</div>
+          </div>
+        </div>`
+          : ''
+      }
+
+      <!-- Provisioning Pipeline Steps -->
+      <div class="space-y-2">
+        <div class="text-[11px] font-mono uppercase tracking-wider text-[#ac8889]">Provisioning Pipeline</div>
+        <ol class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg divide-y divide-[#5c3f40]/45">
+          ${dp.steps
+            .map((step, idx) => {
+              const badge =
+                step.status === 'done'
+                  ? `<span class="w-5 h-5 rounded-full bg-[#4edea3]/15 border border-[#4edea3]/50 text-[#4edea3] inline-flex items-center justify-center shrink-0">${icon('check', 'w-3 h-3')}</span>`
+                  : step.status === 'active'
+                    ? `<span class="w-5 h-5 rounded-full bg-[#89ceff]/15 border border-[#89ceff]/60 text-[#89ceff] inline-flex items-center justify-center shrink-0"><svg class="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><circle cx="12" cy="12" r="9" class="opacity-25"></circle><path d="M21 12a9 9 0 0 0-9-9" stroke-linecap="round"></path></svg></span>`
+                    : step.status === 'error'
+                      ? `<span class="w-5 h-5 rounded-full bg-[#e11d48]/20 border border-[#e11d48] text-[#ffb3b6] inline-flex items-center justify-center shrink-0">${icon('x', 'w-3 h-3')}</span>`
+                      : `<span class="w-5 h-5 rounded-full bg-[#181c24] border border-[#5c3f40] text-[#ac8889] font-mono text-[10px] inline-flex items-center justify-center shrink-0">${idx + 1}</span>`;
+
+              const labelCls =
+                step.status === 'done'
+                  ? 'text-[#dfe2ee]'
+                  : step.status === 'active'
+                    ? 'text-[#89ceff] font-medium'
+                    : step.status === 'error'
+                      ? 'text-[#ffb3b6] font-medium'
+                      : 'text-[#ac8889]';
+
+              const rightTag =
+                step.status === 'done'
+                  ? '<span class="font-mono text-[11px] text-[#4edea3] shrink-0">Done</span>'
+                  : step.status === 'active'
+                    ? '<span class="font-mono text-[11px] text-[#89ceff] shrink-0">Running...</span>'
+                    : step.status === 'error'
+                      ? '<span class="font-mono text-[11px] text-[#ffb3b6] shrink-0">Failed</span>'
+                      : '<span class="font-mono text-[11px] text-[#ac8889]/70 shrink-0">Queued</span>';
+
+              return `
+                <li class="px-4 py-3 flex items-center justify-between gap-3 ${step.status === 'active' ? 'bg-[#181c24]/70' : ''}">
+                  <div class="flex items-start gap-3 min-w-0">
+                    <div class="mt-0.5">${badge}</div>
+                    <div class="min-w-0">
+                      <div class="text-xs ${labelCls}">${escapeHtml(step.label)}</div>
+                      <div class="font-mono text-[11px] text-[#ac8889] truncate mt-0.5">${escapeHtml(step.detail)}</div>
+                    </div>
+                  </div>
+                  ${rightTag}
+                </li>`;
+            })
+            .join('')}
+        </ol>
+      </div>
+
+      <!-- Live FreeBSD Provisioning Console -->
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between text-[11px] font-mono text-[#ac8889]">
+          <span class="uppercase tracking-wider">Provisioning Output</span>
+          <span>bastille / zfs / pfctl</span>
+        </div>
+        <pre id="dd-deploy-log-output" class="bg-[#0a0e16] border border-[#5c3f40] rounded-lg p-3.5 font-mono text-[11px] leading-relaxed max-h-36 overflow-y-auto whitespace-pre-wrap text-[#dfe2ee]">${dp.logs
+          .map((line) => {
+            if (line.startsWith('[ok]')) return `<span class="text-[#4edea3]">${escapeHtml(line)}</span>`;
+            if (line.startsWith('[err]')) return `<span class="text-[#ffb3b6]">${escapeHtml(line)}</span>`;
+            if (line.startsWith('$ ')) return `<span class="text-[#89ceff]">${escapeHtml(line)}</span>`;
+            return `<span class="text-[#e5bdbe]">${escapeHtml(line)}</span>`;
+          })
+          .join('\n')}</pre>
+      </div>
+
+      <!-- Footer Actions -->
+      <div class="pt-3 border-t border-[#5c3f40]/55 flex flex-wrap items-center justify-between gap-2.5">
+        ${
+          isRunning
+            ? `<span class="font-mono text-[11px] text-[#ac8889]">Executing FreeBSD host tasks — you will be redirected automatically upon completion.</span>
+               <button type="button" disabled class="px-4 py-2 rounded-md bg-[#262a33] border border-[#5c3f40] text-[#89ceff] font-medium opacity-80 inline-flex items-center gap-2">
+                 Deploying...
+               </button>`
+            : isCompleted && dp.createdJailJid != null
+              ? `<span class="font-mono text-[11px] text-[#4edea3]">Redirecting to /jails/${dp.createdJailJid}...</span>
+                 <button type="button" data-action="deploy-open-created-jail" data-jid="${dp.createdJailJid}" class="px-4 py-2 rounded-md bg-[#e11d48] hover:bg-[#be0037] text-white font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                   Open Jail #${dp.createdJailJid} ${icon('arrowRight', 'w-3.5 h-3.5')}
+                 </button>`
+              : `<button type="button" data-action="deploy-back-to-form" class="px-4 py-2 rounded-md bg-[#262a33] hover:bg-[#31353e] border border-[#5c3f40] text-[#dfe2ee] font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                   ${icon('arrowLeft', 'w-3.5 h-3.5')} Back to Configuration
+                 </button>
+                 <button type="button" data-action="close-add-jail" class="px-4 py-2 rounded-md bg-[#1c2028] hover:bg-[#262a33] border border-[#5c3f40] text-[#e5bdbe] cursor-pointer">
+                   Close
+                 </button>`
+        }
+      </div>
+    </div>
+  `;
+}
+
 function renderAddJailModal(ui: ClientUIState): string {
   const bridges = ui.backend?.bridges || [];
   const templates = ui.backend?.templates || [];
   const mode = ui.addJailMode;
+  const draft = ui.addJailDraft;
+  const isDeploying = Boolean(ui.deployProgress);
+  const canClose = ui.deployProgress?.status !== 'running';
   const defaultOci =
+    draft?.ociSource ||
     ui.presets[0]?.content ||
     `FROM alpine:3.19\nRUN apk add --no-cache nodejs npm\nWORKDIR /app\nEXPOSE 8080/tcp\nCMD ["node", "server.js"]`;
 
   return `
     <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-[2px]" data-modal-backdrop="add-jail">
-      <div class="w-full max-w-2xl bg-[#181c24] border border-[#5c3f40] rounded-lg shadow-2xl flex flex-col max-h-[90vh]">
+      <div role="dialog" aria-modal="true" aria-labelledby="dd-add-jail-title" class="w-full max-w-2xl bg-[#181c24] border border-[#5c3f40] rounded-lg shadow-2xl flex flex-col max-h-[90vh]">
         <div class="px-6 py-4 border-b border-[#5c3f40]/55 flex items-center justify-between">
           <div>
-            <h3 class="text-base font-semibold text-[#dfe2ee]">Add Jailed System</h3>
-            <p class="text-xs text-[#e5bdbe] mt-0.5">Deploy a Dockerfile, docker-compose.yml, or docker-file.yaml stack, or a custom FreeBSD jail.</p>
+            <h3 id="dd-add-jail-title" class="text-base font-semibold text-[#dfe2ee]">${
+              isDeploying ? 'Deploying Jailed System' : 'Add Jailed System'
+            }</h3>
+            <p class="text-xs text-[#e5bdbe] mt-0.5">${
+              isDeploying
+                ? 'Provisioning ZFS storage, VNET epairs, PF rules, and rc.d supervisor on FreeBSD.'
+                : 'Deploy a Dockerfile, docker-compose.yml, or docker-file.yaml stack, or a custom FreeBSD jail.'
+            }</p>
           </div>
-          <button data-action="close-add-jail" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" aria-label="Close modal">${icon('x', 'w-4 h-4')}</button>
+          ${
+            canClose
+              ? `<button data-action="close-add-jail" class="p-1.5 rounded hover:bg-[#262a33] text-[#e5bdbe] hover:text-[#dfe2ee] cursor-pointer" aria-label="Close modal">${icon('x', 'w-4 h-4')}</button>`
+              : `<span class="font-mono text-[11px] px-2 py-1 rounded bg-[#0a0e16] border border-[#89ceff]/40 text-[#89ceff]">In Progress</span>`
+          }
         </div>
 
+        ${
+          isDeploying
+            ? renderAddJailProgressBody(ui)
+            : `
         <form data-form="add-jail" class="p-6 overflow-y-auto space-y-5 text-xs">
           <!-- Mode Toggle -->
           <div>
@@ -235,41 +430,41 @@ function renderAddJailModal(ui: ClientUIState): string {
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label class="block sm:col-span-2">
                   <span class="block text-[#e5bdbe] mb-1">Docker Image *</span>
-                  <input required name="dockerImage" value="${escapeHtml(ui.selectedDockerImage?.name || 'nginx')}" placeholder="e.g. redis or grafana/grafana" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input required name="dockerImage" value="${escapeHtml(draft?.dockerImage || ui.selectedDockerImage?.name || 'nginx')}" placeholder="e.g. redis or grafana/grafana" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">Tag *</span>
-                  <input required name="dockerTag" value="${escapeHtml(ui.selectedDockerImage?.defaultTag || 'alpine')}" placeholder="latest" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input required name="dockerTag" value="${escapeHtml(draft?.dockerTag || ui.selectedDockerImage?.defaultTag || 'alpine')}" placeholder="latest" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">Jail Name (optional)</span>
-                  <input name="name" value="${escapeHtml(ui.selectedDockerImage ? ui.selectedDockerImage.name.split('/').pop() || '' : '')}" placeholder="auto from image" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input name="name" value="${escapeHtml(draft?.name ?? (ui.selectedDockerImage ? ui.selectedDockerImage.name.split('/').pop() || '' : ''))}" placeholder="auto from image" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">Container Port</span>
-                  <input type="number" name="dockerPort" value="${ui.selectedDockerImage?.defaultPort || 80}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="dockerPort" value="${escapeHtml(draft?.dockerPort || String(ui.selectedDockerImage?.defaultPort || 80))}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">Host Port</span>
-                  <input type="number" name="hostPort" value="${ui.selectedDockerImage?.defaultPort || 8080}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="hostPort" value="${escapeHtml(draft?.hostPort || String(ui.selectedDockerImage?.defaultPort || 8080))}" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">rctl CPU Limit (%)</span>
-                  <input type="number" name="cpuLimitPct" value="200" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="cpuLimitPct" value="${escapeHtml(draft?.cpuLimitPct || '200')}" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">rctl RAM Limit (MB)</span>
-                  <input type="number" name="memLimitMb" value="1024" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="memLimitMb" value="${escapeHtml(draft?.memLimitMb || '1024')}" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1">ZFS HDD Quota (GB)</span>
-                  <input type="number" name="hddLimitGb" value="20" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="hddLimitGb" value="${escapeHtml(draft?.hddLimitGb || '20')}" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
             </div>`
@@ -279,11 +474,11 @@ function renderAddJailModal(ui: ClientUIState): string {
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Jail / Stack Name *</span>
-                  <input required name="name" placeholder="e.g. billing-api" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input required name="name" value="${escapeHtml(draft?.name || '')}" placeholder="e.g. billing-api" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Host Bind Port</span>
-                  <input type="number" name="hostPort" placeholder="e.g. 8085" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="hostPort" value="${escapeHtml(draft?.hostPort || '')}" placeholder="e.g. 8085" min="1" max="65535" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
               <label class="block">
@@ -296,11 +491,11 @@ function renderAddJailModal(ui: ClientUIState): string {
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Jail Name *</span>
-                  <input required name="name" placeholder="e.g. billing-worker" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input required name="name" value="${escapeHtml(draft?.name || '')}" placeholder="e.g. billing-worker" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Origin Image / Tag</span>
-                  <input name="originImage" value="freebsd:14.1-base" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input name="originImage" value="${escapeHtml(draft?.originImage || 'freebsd:14.1-base')}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
 
@@ -308,7 +503,7 @@ function renderAddJailModal(ui: ClientUIState): string {
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Base Template</span>
                   <select name="baseTemplate" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
-                    ${templates.map((t) => `<option value="${escapeHtml(t.name)}">${escapeHtml(t.name)}</option>`).join('')}
+                    ${templates.map((t) => `<option value="${escapeHtml(t.name)}" ${draft?.baseTemplate === t.name ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
                   </select>
                 </label>
                 <label class="block">
@@ -317,7 +512,7 @@ function renderAddJailModal(ui: ClientUIState): string {
                     ${bridges
                       .map(
                         (b) =>
-                          `<option value="${escapeHtml(b.bridgeIface)}">${escapeHtml(b.bridgeIface)} — ${escapeHtml(b.name)} (${escapeHtml(b.subnet)})</option>`
+                          `<option value="${escapeHtml(b.bridgeIface)}" ${draft?.bridgeIface === b.bridgeIface ? 'selected' : ''}>${escapeHtml(b.bridgeIface)} — ${escapeHtml(b.name)} (${escapeHtml(b.subnet)})</option>`
                       )
                       .join('')}
                   </select>
@@ -327,29 +522,29 @@ function renderAddJailModal(ui: ClientUIState): string {
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Supervised rc.d Command</span>
-                  <input name="cmd" value="/usr/local/bin/node /app/server.js" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input name="cmd" value="${escapeHtml(draft?.cmd || '/usr/local/bin/node /app/server.js')}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">Published Ports (host:jail)</span>
-                  <input name="ports" placeholder="3005:3000/tcp" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input name="ports" value="${escapeHtml(draft?.ports || '')}" placeholder="3005:3000/tcp" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
               </div>
 
               <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">rctl CPU (%)</span>
-                  <input type="number" name="cpuLimitPct" value="200" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="cpuLimitPct" value="${escapeHtml(draft?.cpuLimitPct || '200')}" min="25" max="1600" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">rctl RAM (MB)</span>
-                  <input type="number" name="memLimitMb" value="2048" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="memLimitMb" value="${escapeHtml(draft?.memLimitMb || '2048')}" min="128" max="65536" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="block">
                   <span class="block text-[#e5bdbe] mb-1.5">ZFS HDD (GB)</span>
-                  <input type="number" name="hddLimitGb" value="25" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                  <input type="number" name="hddLimitGb" value="${escapeHtml(draft?.hddLimitGb || '25')}" min="1" max="2000" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
                 </label>
                 <label class="flex items-center gap-2 py-2 cursor-pointer text-[#dfe2ee]">
-                  <input type="checkbox" name="readOnlyRoot" class="accent-[#e11d48]" />
+                  <input type="checkbox" name="readOnlyRoot" ${draft?.readOnlyRoot ? 'checked' : ''} class="accent-[#e11d48]" />
                   <span>Read-only root</span>
                 </label>
               </div>
@@ -363,14 +558,14 @@ function renderAddJailModal(ui: ClientUIState): string {
               <label class="block">
                 <span class="block text-[#ac8889] mb-1">Bind Mode</span>
                 <select name="bindMode" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]">
-                  <option value="local">Localhost only (127.0.0.1 / lo0)</option>
-                  <option value="vnet">VNET Subnet IP only (internal)</option>
-                  <option value="all">Public / Specific IP (0.0.0.0)</option>
+                  <option value="local" ${!draft?.bindMode || draft.bindMode === 'local' ? 'selected' : ''}>Localhost only (127.0.0.1 / lo0)</option>
+                  <option value="vnet" ${draft?.bindMode === 'vnet' ? 'selected' : ''}>VNET Subnet IP only (internal)</option>
+                  <option value="all" ${draft?.bindMode === 'all' ? 'selected' : ''}>Public / Specific IP (0.0.0.0)</option>
                 </select>
               </label>
               <label class="block">
                 <span class="block text-[#ac8889] mb-1">Custom Bind IP (optional)</span>
-                <input name="bindAddress" placeholder="auto (e.g. 127.0.0.1 or 10.240.0.45)" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                <input name="bindAddress" value="${escapeHtml(draft?.bindAddress || '')}" placeholder="auto (e.g. 127.0.0.1 or 10.240.0.45)" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
               </label>
             </div>
           </div>
@@ -378,13 +573,13 @@ function renderAddJailModal(ui: ClientUIState): string {
           <!-- Optional Port Password Protection -->
           <div class="pt-3 border-t border-[#5c3f40]/55 space-y-3">
             <label class="flex items-center gap-2.5 cursor-pointer text-[#dfe2ee]">
-              <input type="checkbox" name="portAuthEnabled" class="accent-[#e11d48]" />
+              <input type="checkbox" name="portAuthEnabled" ${draft?.portAuthEnabled ? 'checked' : ''} class="accent-[#e11d48]" />
               <span>Password-protect the bound port (Nginx auth guard)</span>
             </label>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <label class="block">
                 <span class="block text-[#ac8889] mb-1">Port Auth Username</span>
-                <input name="portAuthUser" value="ops" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
+                <input name="portAuthUser" value="${escapeHtml(draft?.portAuthUser || 'ops')}" class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee]" />
               </label>
               <label class="block">
                 <span class="block text-[#ac8889] mb-1">Port Auth Password</span>
@@ -399,7 +594,8 @@ function renderAddJailModal(ui: ClientUIState): string {
               ${icon('plus', 'w-3.5 h-3.5')} Deploy Jailed System
             </button>
           </div>
-        </form>
+        </form>`
+        }
       </div>
     </div>
   `;
