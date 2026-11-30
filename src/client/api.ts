@@ -26,6 +26,7 @@ export interface AuthStatusResponse {
   ok: boolean;
   configured: boolean;
   envOverride: boolean;
+  setupTokenRequired?: boolean;
   authenticated: boolean;
   username: string | null;
 }
@@ -96,10 +97,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
 
-  setupAdmin: (username: string, password: string) =>
+  setupAdmin: (username: string, password: string, setupToken?: string) =>
     requestJson<AuthSessionResponse>('/api/auth/setup', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, ...(setupToken ? { setupToken } : {}) }),
     }),
 
   loginAdmin: (username: string, password: string) =>

@@ -10,31 +10,43 @@ import {
   listOpsScriptFiles,
   readOpsScriptFile,
 } from './src/server/opsScripts.ts';
-import { PanelAuthManager, sanitizeFilename, sanitizeSingleLine } from './src/server/security.ts';
+import {
+  PanelAuthManager,
+  buildCspHeader,
+  isFreeBsdHostRuntime,
+  parseTrustProxyConfig,
+  resolveClientKey,
+  sanitizeFilename,
+  sanitizeSingleLine,
+} from './src/server/security.ts';
 import { searchDockerHubImages } from './src/server/orchestratorEngine.ts';
-
-function getClientKey(req: express.Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.trim()) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.socket.remoteAddress || 'unknown';
-}
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
+  const freeBsdHost = isFreeBsdHostRuntime();
+  const bindHost =
+    (process.env.BIND_HOST || process.env.HOST || '').trim() ||
+    (freeBsdHost ? '127.0.0.1' : '0.0.0.0');
+  const trustProxyCfg = parseTrustProxyConfig(process.env.TRUST_PROXY);
+  const trustProxyEnabled = trustProxyCfg !== false;
+  if (trustProxyEnabled) {
+    app.set('trust proxy', trustProxyCfg);
+  }
+  const cspHeader = buildCspHeader({ freeBsdHost });
+
   const store = new DaemonDeckStore();
   const auth = new PanelAuthManager(process.env.DATA_DIR);
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
 
-  // Baseline HTTP security headers (omit X-Frame-Options so preview iframe continues to work)
+  // Baseline HTTP security headers including Content-Security-Policy with frame-ancestors
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Content-Security-Policy', cspHeader);
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
     }
@@ -52,7 +64,7 @@ async function startServer() {
       try {
         const originHost = new URL(origin).host.toLowerCase();
         const forwardedHost =
-          typeof req.headers['x-forwarded-host'] === 'string'
+          (trustProxyEnabled || !freeBsdHost) && typeof req.headers['x-forwarded-host'] === 'string'
             ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
             : '';
         const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
@@ -80,16 +92,18 @@ async function startServer() {
       ok: true,
       configured: auth.isConfigured(),
       envOverride: auth.isEnvOverrideActive(),
+      setupTokenRequired: auth.isSetupTokenRequired(),
       authenticated: verified.valid,
       username: verified.valid ? verified.username : null,
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
+  app.post('/api/auth/setup', async (req, res) => {
     const username = typeof req.body?.username === 'string' ? req.body.username : 'admin';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const clientKey = getClientKey(req);
-    const result = auth.setupFirstAdmin(username, password, clientKey);
+    const setupToken = typeof req.body?.setupToken === 'string' ? req.body.setupToken : '';
+    const clientKey = resolveClientKey(req, trustProxyEnabled);
+    const result = await auth.setupFirstAdmin(username, password, clientKey, setupToken);
     if (!result.ok) {
       store.appendAuditEvent(
         'AUTH',
@@ -105,11 +119,11 @@ async function startServer() {
     res.status(201).json(result);
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const username = typeof req.body?.username === 'string' ? req.body.username : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const clientKey = getClientKey(req);
-    const result = auth.login(username, password, clientKey);
+    const clientKey = resolveClientKey(req, trustProxyEnabled);
+    const result = await auth.login(username, password, clientKey);
     if (!result.ok) {
       store.appendAuditEvent(
         'AUTH',
@@ -1188,8 +1202,8 @@ export class ErrorOverlay {}
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[DaemonDeck] Full-stack FreeBSD Control Plane listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, bindHost, () => {
+    console.log(`[DaemonDeck] Full-stack FreeBSD Control Plane listening on http://${bindHost}:${PORT}`);
   });
 }
 

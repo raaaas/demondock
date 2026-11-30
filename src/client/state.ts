@@ -71,6 +71,7 @@ export interface ClientUIState {
   authChecked: boolean;
   authConfigured: boolean;
   authEnvOverride: boolean;
+  authSetupTokenRequired: boolean;
   authAuthenticated: boolean;
   authUsername: string | null;
   authError: string | null;

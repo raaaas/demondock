@@ -54,6 +54,7 @@ const ui: ClientUIState = {
   authChecked: false,
   authConfigured: false,
   authEnvOverride: false,
+  authSetupTokenRequired: false,
   authAuthenticated: false,
   authUsername: null,
   authError: null,
@@ -384,7 +385,23 @@ function renderAuthGate(): string {
                 placeholder="Re-enter password"
                 class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]"
               />
+            </label>
+            ${
+              ui.authSetupTokenRequired
+                ? `
+            <label class="block">
+              <span class="block text-[#e5bdbe] mb-1.5">Host Setup Token (<span class="font-mono text-[#89ceff]">DAEMONDECK_SETUP_TOKEN</span>)</span>
+              <input
+                required
+                name="setupToken"
+                type="password"
+                autocomplete="one-time-code"
+                placeholder="Enter one-time host setup token"
+                class="w-full bg-[#0a0e16] border border-[#5c3f40] rounded-md px-3 py-2 font-mono text-[#dfe2ee] focus:outline-none focus:border-[#89ceff]"
+              />
             </label>`
+                : ''
+            }`
               : ''
           }
 
@@ -2046,6 +2063,7 @@ appRoot.addEventListener('submit', async (e) => {
         const username = String(fd.get('username') || 'admin').trim();
         const password = String(fd.get('password') || '');
         const confirmPassword = String(fd.get('confirmPassword') || '');
+        const setupToken = String(fd.get('setupToken') || '').trim();
         if (password !== confirmPassword) {
           ui.authError = 'Passwords do not match.';
           renderFull();
@@ -2055,10 +2073,11 @@ appRoot.addEventListener('submit', async (e) => {
         ui.authError = null;
         renderFull();
         try {
-          const res = await api.setupAdmin(username, password);
+          const res = await api.setupAdmin(username, password, setupToken || undefined);
           if (res.ok && res.token) {
             setAuthToken(res.token);
             ui.authConfigured = true;
+            ui.authSetupTokenRequired = false;
             ui.authAuthenticated = true;
             ui.authUsername = res.username || username;
             ui.authError = null;
@@ -2993,6 +3012,7 @@ async function init(): Promise<void> {
     ui.authChecked = true;
     ui.authConfigured = status.configured;
     ui.authEnvOverride = status.envOverride;
+    ui.authSetupTokenRequired = Boolean(status.setupTokenRequired);
     ui.authAuthenticated = status.authenticated;
     ui.authUsername = status.username || 'admin';
     if (status.authenticated) {

@@ -506,13 +506,76 @@ function escapeShellSingleQuoteContent(val: unknown): string {
     .replace(/['"`$\\]/g, '');
 }
 
-function sanitizeMountPath(raw: string): string {
+function shellSingleQuote(val: unknown): string {
+  // eslint-disable-next-line no-control-regex
+  const clean = String(val ?? '').replace(/[\r\n\x00]/g, ' ');
+  return `'${clean.replace(/'/g, `'\\''`)}'`;
+}
+
+const SECRET_ENV_KEY_RE = /(?:SECRET|TOKEN|PASS(?:WORD|PHRASE)?|API_?KEY|PRIVATE_?KEY|AUTH|CREDENTIAL|DATABASE_URL|DSN|COOKIE_KEY)/i;
+
+export function isSensitiveEnvKey(key: string): boolean {
+  return SECRET_ENV_KEY_RE.test(key);
+}
+
+export function buildServiceEnvFile(env: Record<string, string>): string {
+  const lines = [
+    '# Mode 0600 — Managed by DaemonDeck (isolated from world-readable rc.d scripts)',
+  ];
+  for (const [k, v] of Object.entries(env || {})) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)) continue;
+    lines.push(`export ${k}="${escapeShellDoubleQuote(v)}"`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+function sanitizeMountPath(raw: string, fallback = '/data'): string {
   const cleaned = String(raw || '')
     // eslint-disable-next-line no-control-regex
-    .replace(/[\r\n\t\x00-\x1f\x7f\s]+/g, '')
-    .replace(/\.{2,}/g, '');
-  if (!cleaned) return '/data';
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, '')
+    .replace(/[^A-Za-z0-9._/@:+-]/g, '')
+    .replace(/\.{2,}/g, '')
+    .replace(/\/{2,}/g, '/');
+  if (!cleaned || cleaned === '/') return fallback;
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+}
+
+function sanitizeCopyToken(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  // Reject control chars, newlines, NUL, and shell metacharacters
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\r\n\x00-\x1f\x7f;|&$`'"\\<>()!{}[\]]/.test(trimmed)) {
+    return null;
+  }
+  // Reject parent directory traversal segments
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (normalized.split('/').some((seg) => seg === '..')) {
+    return null;
+  }
+  // Allow only safe relative/absolute build path tokens (globs like * and ? allowed for COPY patterns)
+  if (!/^[A-Za-z0-9._/*?@:+-]+$/.test(normalized)) {
+    return null;
+  }
+  return normalized;
+}
+
+function sanitizeCopyUrl(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\s\r\n\x00-\x1f\x7f'"`$;&|<>\\]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePkgToken(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!/^[A-Za-z0-9._+-]{1,128}$/.test(trimmed)) return null;
+  return trimmed;
 }
 
 function sanitizePosixUser(raw?: string): string {
@@ -607,13 +670,28 @@ function buildRcScript(spec: {
     dependsOn.length > 0
       ? `NETWORKING LOGIN ${dependsOn.map((d) => sanitizeJailId(d)).join(' ')}`
       : 'NETWORKING LOGIN';
-  const envExports = Object.entries(env)
-    .filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k))
+  const validEnvEntries = Object.entries(env).filter(([k]) =>
+    /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)
+  );
+  const publicEnvExports = validEnvEntries
+    .filter(([k]) => !isSensitiveEnvKey(k))
     .map(([k, v]) => `export ${k}="${escapeShellDoubleQuote(v)}"`)
     .join('\n');
+  const hasSensitiveEnv = validEnvEntries.some(([k]) => isSensitiveEnvKey(k));
+  const envFileBlock =
+    validEnvEntries.length > 0
+      ? `\n# Load isolated mode-0600 service environment file (keeps secrets out of rc.d)\n[ -f "/usr/local/etc/daemondeck/env/${rcServiceName}.env" ] && . "/usr/local/etc/daemondeck/env/${rcServiceName}.env"\n`
+      : '';
+  const envBlock = [
+    publicEnvExports ? `\n# OCI non-secret ENV defaults\n${publicEnvExports}\n` : '',
+    hasSensitiveEnv
+      ? `# Sensitive ENV keys (${validEnvEntries.filter(([k]) => isSensitiveEnvKey(k)).map(([k]) => k).join(', ')}) are isolated in /usr/local/etc/daemondeck/env/${rcServiceName}.env (chmod 0600)\n`
+      : '',
+    envFileBlock,
+  ].join('');
   const restartFlag = restartPolicy === 'no' ? '' : ' -r -R 3';
   const safeUser = sanitizePosixUser(user);
-  const safeWorkdir = sanitizeMountPath(workdir || '/app');
+  const safeWorkdir = sanitizeMountPath(workdir || '/app', '/app');
   const safeStopSignal = normalizeStopSignal(stopSignal);
   const sigStopLine = safeStopSignal ? `\nsig_stop="${safeStopSignal}"` : '';
   const safeCmd = escapeShellDoubleQuote(cmd);
@@ -643,7 +721,7 @@ logfile="/var/log/\${name}.log"
 command="/usr/sbin/daemon"
 ${rcServiceName}_chdir="${safeWorkdir}"
 ${rcServiceName}_user="${safeUser}"${sigStopLine}
-${envExports ? `\n# OCI ENV variables\n${envExports}\n` : ''}
+${envBlock}
 command_args="-f${restartFlag} -P \${pidfile} -t \${name} -o \${logfile} -- ${safeCmd}"
 
 start_precmd="${rcServiceName}_prestart"
@@ -719,7 +797,7 @@ function buildJailConf(spec: {
       const mask = parseCidrMask(n.subnet);
       const epairBase = n.epairHost.replace(/a$/, '');
       prestartLines.push(
-        `  exec.prestart += "ifconfig ${n.bridge} >/dev/null 2>&1 || ifconfig ${n.bridge} create inet ${n.gateway}/${mask} description '${n.networkName}' up";`
+        `  exec.prestart += "ifconfig ${n.bridge} >/dev/null 2>&1 || ifconfig ${n.bridge} create inet ${n.gateway}/${mask} description '${escapeShellSingleQuoteContent(n.networkName)}' up";`
       );
       prestartLines.push(
         `  exec.prestart += "ifconfig ${epairBase} create && ifconfig ${n.epairHost} up && ifconfig ${n.bridge} addm ${n.epairHost}";`
@@ -1012,12 +1090,12 @@ export function transpileDockerfile(
         break;
       }
       case 'WORKDIR': {
-        workdir = interpolateDockerVars(rest || '/app', currentVars());
+        workdir = sanitizeMountPath(interpolateDockerVars(rest || '/app', currentVars()), '/app');
         break;
       }
       case 'USER': {
         const rawUser = interpolateDockerVars(rest, currentVars());
-        user = rawUser.split(':')[0].trim() || 'root';
+        user = sanitizePosixUser(rawUser.split(':')[0].trim() || 'root');
         break;
       }
       case 'RUN': {
@@ -1558,38 +1636,71 @@ function buildZfsProvisionScript(
   lines.push('', '# 3. Provision packages, COPY assets, RUN build steps, and jailed rc.d services');
   for (const svc of services) {
     const jailRoot = `/${zpool}/jails/${svc.serviceName}/root`;
+    const safeWorkdir = sanitizeMountPath(svc.workdir || '/app', '/app');
     if (svc.buildStages && svc.buildStages.length > 1) {
-      lines.push(`# Multi-stage Dockerfile stages: ${svc.buildStages.join(' -> ')}`);
+      const safeStages = svc.buildStages.map((st) => escapeShellSingleQuoteContent(st)).join(' -> ');
+      lines.push(`# Multi-stage Dockerfile stages: ${safeStages}`);
     }
-    if (svc.pkgInstalls.length > 0) {
-      lines.push(`pkg -j ${svc.jailName} install -y ${svc.pkgInstalls.join(' ')}`);
+    const safePkgs = svc.pkgInstalls
+      .map((p) => sanitizePkgToken(p))
+      .filter((p): p is string => Boolean(p));
+    if (safePkgs.length > 0) {
+      lines.push(`pkg -j ${svc.jailName} install -y ${safePkgs.join(' ')}`);
     }
-    if (svc.user && svc.user !== 'root' && !/^\d+$/.test(svc.user)) {
+    const safeUser = sanitizePosixUser(svc.user);
+    if (safeUser && safeUser !== 'root' && /^[a-zA-Z_][a-zA-Z0-9._-]{0,31}$/.test(safeUser)) {
       lines.push(
-        `pw -R ${jailRoot} usershow ${svc.user} >/dev/null 2>&1 || pw -R ${jailRoot} useradd ${svc.user} -m -s /bin/sh`
+        `pw -R ${jailRoot} usershow ${safeUser} >/dev/null 2>&1 || pw -R ${jailRoot} useradd ${safeUser} -m -s /bin/sh`
       );
     }
     for (const cp of svc.copyDirectives) {
-      const workBase = (svc.workdir.startsWith('/') ? svc.workdir : '/' + svc.workdir).replace(/\/+$/, '');
-      const cleanRel = cp.dest.replace(/^\.\/+/, '').replace(/^\.$/, '');
-      const destPath = cp.dest.startsWith('/')
-        ? `${jailRoot}${cp.dest}`
-        : cleanRel
-          ? `${jailRoot}${workBase}/${cleanRel}`
+      const workBase = safeWorkdir.replace(/\/+$/, '') || '/app';
+      const rawDest = String(cp.dest || '').trim();
+      const isTrailingDir = rawDest === '.' || rawDest === './' || rawDest.endsWith('/');
+      const safeDestRel = rawDest.startsWith('/')
+        ? sanitizeMountPath(rawDest, workBase)
+        : rawDest === '.' || rawDest === './'
+          ? ''
+          : sanitizeMountPath(rawDest.replace(/^\.\/+/, ''), '').replace(/^\/+/, '');
+      const destPath = rawDest.startsWith('/')
+        ? `${jailRoot}${safeDestRel}`
+        : safeDestRel
+          ? `${jailRoot}${workBase}/${safeDestRel}${isTrailingDir ? '/' : ''}`
           : `${jailRoot}${workBase}/`;
+      const destDir = destPath.endsWith('/') ? destPath : destPath.slice(0, destPath.lastIndexOf('/')) || jailRoot;
       if (cp.fromStage) {
-        lines.push(`# COPY --from=${cp.fromStage} ${cp.src} -> ${cp.dest}`);
+        const safeFrom = escapeShellSingleQuoteContent(cp.fromStage);
+        lines.push(`# COPY --from=${safeFrom} ${escapeShellSingleQuoteContent(cp.src)} -> ${escapeShellSingleQuoteContent(cp.dest)}`);
       }
       if (/^https?:\/\//i.test(cp.src)) {
-        lines.push(`mkdir -p "$(dirname "${destPath}")" && fetch -o "${destPath}" "${cp.src}"`);
+        const safeUrl = sanitizeCopyUrl(cp.src);
+        if (!safeUrl) {
+          lines.push(`# [BLOCKED] Rejected unsafe ADD URL containing shell metacharacters`);
+          continue;
+        }
+        lines.push(
+          `mkdir -p -- ${shellSingleQuote(destDir)} && fetch -o ${shellSingleQuote(destPath)} -- ${shellSingleQuote(safeUrl)}`
+        );
       } else {
-        lines.push(`mkdir -p "$(dirname "${destPath}")" && cp -R ${cp.src} "${destPath}"`);
+        const srcTokens = String(cp.src || '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((tok) => sanitizeCopyToken(tok));
+        if (srcTokens.length === 0 || srcTokens.some((t) => t === null)) {
+          lines.push(`# [BLOCKED] Rejected unsafe COPY/ADD source path containing traversal or shell metacharacters`);
+          continue;
+        }
+        const quotedSrcs = (srcTokens as string[]).map((t) => shellSingleQuote(t)).join(' ');
+        lines.push(
+          `mkdir -p -- ${shellSingleQuote(destDir)} && cp -R -- ${quotedSrcs} ${shellSingleQuote(destPath)}`
+        );
       }
     }
     for (const rawRun of svc.runCommands) {
       const steps = filterNonPkgRunSteps(rawRun);
       for (const step of steps) {
-        lines.push(`jexec ${svc.jailName} /bin/sh -c 'cd ${svc.workdir || '/app'} && ${step.replace(/'/g, `'\\''`)}'`);
+        const innerScript = `cd ${safeWorkdir} && ${step}`;
+        lines.push(`jexec ${svc.jailName} /bin/sh -c ${shellSingleQuote(innerScript)}`);
       }
     }
     lines.push(`sysrc -j ${svc.jailName} ${svc.rcServiceName}_enable="YES"`);

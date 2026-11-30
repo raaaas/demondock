@@ -2,7 +2,6 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
 import type {
   ArtifactFileEntry,
   BackendState,
@@ -24,6 +23,7 @@ import type {
   ZfsDataset,
 } from '../types/freebsd';
 import {
+  buildServiceEnvFile,
   detectSourceMode,
   parseCidrMask,
   sanitizeHostname,
@@ -33,6 +33,23 @@ import {
   transpileDockerfileYaml,
 } from '../engine/transpiler';
 import { executeBsdCommand } from '../engine/terminalSim';
+import {
+  applyDomainVhostLive,
+  applyPfConfLive,
+  checkAllDaemonsLive,
+  createBridgeLive,
+  createZfsVolumeLive,
+  daemonActionLive,
+  deleteBridgeLive,
+  deleteZfsVolumeLive,
+  execLiveCommand,
+  jailActionLive,
+  killSessionLive,
+  provisionJailLive,
+  rollbackZfsLive,
+  snapshotZfsLive,
+  syncLiveHostState,
+} from './freebsdLive';
 import {
   atomicWriteFileSync,
   isValidAuthUser,
@@ -992,16 +1009,21 @@ export class DaemonDeckStore {
   private auditLogFile: string;
   private artifactsDir: string;
   private state: BackendState;
+  private lastLiveSyncAt = 0;
 
   constructor(dataDir?: string) {
     this.dataDir = path.resolve(dataDir || process.env.DATA_DIR || './data');
     this.stateFile = path.join(this.dataDir, 'state.json');
     this.auditLogFile = path.join(this.dataDir, 'audit.log');
     this.artifactsDir = path.join(this.dataDir, 'freebsd-artifacts');
-    fs.mkdirSync(this.dataDir, { recursive: true });
-    fs.mkdirSync(this.artifactsDir, { recursive: true });
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.artifactsDir, { recursive: true, mode: 0o700 });
 
     this.state = this.loadOrSeed();
+    if (this.state.liveFreeBsdHost) {
+      syncLiveHostState(this.state);
+      this.lastLiveSyncAt = Date.now();
+    }
     this.materializeAllArtifacts();
     this.persist();
   }
@@ -1096,7 +1118,7 @@ export class DaemonDeckStore {
     }
   }
 
-  private safeWriteArtifactTo(baseDir: string, relativePath: string, content: string): void {
+  private safeWriteArtifactTo(baseDir: string, relativePath: string, content: string, mode = 0o600): void {
     const cleanRel = relativePath.replace(/^\/+/, '');
     if (!cleanRel || cleanRel.includes('\0')) {
       throw new Error(`Invalid artifact path: ${relativePath}`);
@@ -1105,8 +1127,13 @@ export class DaemonDeckStore {
     if (!resolved.startsWith(baseDir + path.sep)) {
       throw new Error(`Invalid artifact path: ${relativePath}`);
     }
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    fs.writeFileSync(resolved, content, { encoding: 'utf-8', mode: 0o640 });
+    fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(resolved, content, { encoding: 'utf-8', mode });
+    try {
+      fs.chmodSync(resolved, mode);
+    } catch {
+      // Ignore chmod errors on virtual filesystems
+    }
   }
 
   public readArtifact(relativePath: string): { relativePath: string; content: string } {
@@ -1209,7 +1236,7 @@ export class DaemonDeckStore {
     // never observe a deleted or half-written artifacts directory (TOCTOU race fix).
     const stagingDir = `${this.artifactsDir}.staging.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
     const prevBackupDir = `${this.artifactsDir}.prev.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-    fs.mkdirSync(stagingDir, { recursive: true });
+    fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
 
     const files: ArtifactFileEntry[] = [];
 
@@ -1221,9 +1248,9 @@ export class DaemonDeckStore {
         const rcPath = `usr/local/etc/rc.d/${safeRcName}`;
         const fstabPath = `etc/fstab.${safeName}`;
 
-        this.safeWriteArtifactTo(stagingDir, jailConfPath, jail.jailConf + '\n');
-        this.safeWriteArtifactTo(stagingDir, rcPath, jail.rcScript + '\n');
-        this.safeWriteArtifactTo(stagingDir, fstabPath, jail.fstabConf + '\n');
+        this.safeWriteArtifactTo(stagingDir, jailConfPath, jail.jailConf + '\n', 0o600);
+        this.safeWriteArtifactTo(stagingDir, rcPath, jail.rcScript + '\n', 0o600);
+        this.safeWriteArtifactTo(stagingDir, fstabPath, jail.fstabConf + '\n', 0o600);
 
         files.push(
           {
@@ -1243,10 +1270,21 @@ export class DaemonDeckStore {
           }
         );
 
+        const envContent = buildServiceEnvFile(jail.env || {});
+        if (envContent) {
+          const envPath = `usr/local/etc/daemondeck/env/${safeRcName}.env`;
+          this.safeWriteArtifactTo(stagingDir, envPath, envContent + '\n', 0o600);
+          files.push({
+            relativePath: envPath,
+            sizeBytes: Buffer.byteLength(envContent + '\n'),
+            category: 'settings',
+          });
+        }
+
         if (jail.portAuthEnabled) {
           const guardPath = `usr/local/etc/nginx/conf.d/jail-guard-${safeName}.conf`;
           const guardConf = this.buildJailPortAuthConf(jail);
-          this.safeWriteArtifactTo(stagingDir, guardPath, guardConf);
+          this.safeWriteArtifactTo(stagingDir, guardPath, guardConf, 0o600);
           files.push({
             relativePath: guardPath,
             sizeBytes: Buffer.byteLength(guardConf),
@@ -1511,16 +1549,6 @@ export class DaemonDeckStore {
     return lines.join('\n') + '\n';
   }
 
-  private tryNativeExec(binary: string, args: string[]): void {
-    if (!this.state.liveFreeBsdHost) return;
-    // Parameterized execFileSync (never shell: true) only when explicitly enabled on a FreeBSD host
-    try {
-      execFileSync(binary, args, { stdio: 'ignore', timeout: 8000 });
-    } catch {
-      // Non-fatal fallback recorded in syslog
-    }
-  }
-
   public addLog(
     level: SyslogEntry['level'],
     category: SyslogEntry['category'],
@@ -1543,6 +1571,10 @@ export class DaemonDeckStore {
   }
 
   public getState(): BackendState {
+    if (this.state.liveFreeBsdHost && Date.now() - this.lastLiveSyncAt > 2000) {
+      syncLiveHostState(this.state);
+      this.lastLiveSyncAt = Date.now();
+    }
     annotateEnvStatus(this.state.settings);
     return this.state;
   }
@@ -1884,6 +1916,32 @@ export class DaemonDeckStore {
     }
 
     this.materializeAllArtifacts();
+    if (this.state.liveFreeBsdHost) {
+      const masterPf = this.buildMasterPfConf();
+      const liveErrors: string[] = [];
+      for (const j of createdJails) {
+        const prov = provisionJailLive({
+          jail: j,
+          bridges: this.state.bridges,
+          datasets: this.state.datasets,
+          masterPfConf: masterPf,
+          envFileContent: buildServiceEnvFile(j.env || {}),
+        });
+        if (!prov.ok) {
+          j.state = 'Stopped';
+          j.logs.push(`[${isoUtc()}] [ERROR] Live FreeBSD provision failed: ${prov.error}`);
+          liveErrors.push(`${j.name}: ${prov.error}`);
+        } else {
+          for (const d of prov.details) j.logs.push(`[${isoUtc()}] [live] ${d}`);
+        }
+      }
+      if (liveErrors.length > 0) {
+        this.persist();
+        return { ok: false, errors: liveErrors, jails: createdJails, stack: createdStack };
+      }
+      syncLiveHostState(this.state);
+      this.lastLiveSyncAt = Date.now();
+    }
     this.persist();
     return { ok: true, jails: createdJails, stack: createdStack };
   }
@@ -2165,6 +2223,24 @@ ${safeId} {
 
     this.addLog('JAIL', 'JAILS', `bastille: provisioned jail "${cleanName}" (JID ${jid}) on ${bridge.bridgeIface} (${ip})`);
     this.materializeAllArtifacts();
+    if (this.state.liveFreeBsdHost) {
+      const prov = provisionJailLive({
+        jail,
+        bridges: this.state.bridges,
+        datasets: this.state.datasets,
+        masterPfConf: this.buildMasterPfConf(),
+        envFileContent: buildServiceEnvFile(jail.env || {}),
+      });
+      if (!prov.ok) {
+        jail.state = 'Stopped';
+        jail.logs.push(`[${isoUtc()}] [ERROR] ${prov.error}`);
+        this.persist();
+        return { ok: false, error: prov.error, jail };
+      }
+      for (const d of prov.details) jail.logs.push(`[${isoUtc()}] [live] ${d}`);
+      syncLiveHostState(this.state);
+      this.lastLiveSyncAt = Date.now();
+    }
     this.persist();
     return { ok: true, jail };
   }
@@ -2177,8 +2253,18 @@ ${safeId} {
     if (idx === -1) return { ok: false, error: `Jail #${jid} not found.` };
     const jail = this.state.jails[idx];
 
+    if (this.state.liveFreeBsdHost) {
+      const res = jailActionLive(jail, action);
+      if (!res.ok) {
+        const errMsg = `Live FreeBSD "${action}" failed on "${jail.name}": ${res.stderr || res.stdout || `exit ${res.exitCode}`}`;
+        jail.logs.push(`[${isoUtc()}] [ERROR] ${errMsg}`);
+        this.addLog('PF BLOCK', 'JAILS', errMsg);
+        this.persist();
+        return { ok: false, error: errMsg };
+      }
+    }
+
     if (action === 'remove') {
-      this.tryNativeExec('bastille', ['destroy', '-f', jail.name]);
       this.state.jails.splice(idx, 1);
       this.addLog('PF BLOCK', 'JAILS', `bastille: destroyed jail "${jail.name}" (JID ${jid})`);
       this.materializeAllArtifacts();
@@ -2190,7 +2276,6 @@ ${safeId} {
     switch (action) {
       case 'start':
       case 'resume':
-        this.tryNativeExec('bastille', ['start', jail.name]);
         jail.state = 'Running';
         jail.cpuPct = jail.cpuPct || 5.4;
         jail.memUsedMb = jail.memUsedMb || Math.round(jail.memLimitMb * 0.22);
@@ -2205,7 +2290,6 @@ ${safeId} {
         break;
       case 'stop':
       case 'kill':
-        this.tryNativeExec('bastille', ['stop', jail.name]);
         jail.state = 'Stopped';
         jail.cpuPct = 0;
         jail.memUsedMb = 0;
@@ -2214,7 +2298,6 @@ ${safeId} {
         break;
       case 'restart':
       case 'recreate':
-        this.tryNativeExec('bastille', ['restart', jail.name]);
         jail.state = 'Running';
         jail.cpuPct = Number((4.0 + Math.random() * 6).toFixed(1));
         jail.memUsedMb = jail.memUsedMb || Math.round(jail.memLimitMb * 0.25);
@@ -2223,6 +2306,10 @@ ${safeId} {
         break;
     }
 
+    if (this.state.liveFreeBsdHost) {
+      syncLiveHostState(this.state);
+      this.lastLiveSyncAt = Date.now();
+    }
     this.materializeAllArtifacts();
     this.persist();
     return { ok: true };
@@ -2261,6 +2348,12 @@ ${safeId} {
     if (!jail) return { ok: false, error: 'Jail not found' };
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const snapName = `${jail.zfsDataset}@snap-${stamp}`;
+    if (this.state.liveFreeBsdHost) {
+      const res = snapshotZfsLive(snapName);
+      if (!res.ok) {
+        return { ok: false, error: `zfs snapshot failed: ${res.stderr || res.stdout}` };
+      }
+    }
     jail.snapshots.unshift({
       id: `snap-${Date.now()}`,
       name: snapName,
@@ -2281,6 +2374,12 @@ ${safeId} {
     if (!matched) {
       return { ok: false, error: 'Snapshot not found for this jail.' };
     }
+    if (this.state.liveFreeBsdHost) {
+      const res = rollbackZfsLive(matched.name);
+      if (!res.ok) {
+        return { ok: false, error: `zfs rollback failed: ${res.stderr || res.stdout}` };
+      }
+    }
     jail.logs.push(`[${isoUtc()}] [zfs] Rolled back ${jail.zfsDataset} to ${matched.name}`);
     this.addLog('ZFS SCRUB', 'JAILS', `zfs: rolled back ${jail.zfsDataset} to ${matched.name}`);
     this.persist();
@@ -2289,6 +2388,16 @@ ${safeId} {
 
   public execCommand(jid: number | null, command: string): { output: string; clear?: boolean } {
     const targetJail = jid !== null ? this.state.jails.find((j) => j.jid === jid) || null : null;
+    if (this.state.liveFreeBsdHost) {
+      const safeCmdLog = sanitizeSingleLine(command, 200);
+      this.appendAuditEvent('TERMINAL', `[EXEC] target=${targetJail ? targetJail.name : 'host'} cmd="${safeCmdLog}"`);
+      const liveRes = execLiveCommand(targetJail ? targetJail.name : null, command);
+      if (targetJail && command.trim() && !liveRes.clear) {
+        targetJail.logs.push(`[${isoUtc()}] [jexec] # ${safeCmdLog}`);
+        this.persist();
+      }
+      return liveRes;
+    }
     const res = executeBsdCommand(command, {
       targetJail,
       jails: this.state.jails,
@@ -2442,6 +2551,16 @@ ${safeId} {
       });
     }
 
+    if (this.state.liveFreeBsdHost) {
+      const brRes = createBridgeLive(bridge);
+      if (!brRes.ok) {
+        return { ok: false, error: `ifconfig ${bridge.bridgeIface} failed: ${brRes.stderr || brRes.stdout}` };
+      }
+      const pfRes = applyPfConfLive(this.buildMasterPfConf());
+      if (!pfRes.ok) {
+        return { ok: false, error: `PF reload failed: ${pfRes.stderr || pfRes.stdout}` };
+      }
+    }
     this.addLog('INFO', 'PF LOG', `vnet: created ${bridge.bridgeIface} "${bridge.name}" (${bridge.subnet}, ${bridge.internalOnly ? 'internal' : 'NAT'})`);
     this.materializeAllArtifacts();
     this.persist();
@@ -2454,6 +2573,12 @@ ${safeId} {
     const inUse = this.state.jails.some((j) => j.vnet.some((v) => v.bridge === bridge.bridgeIface));
     if (inUse) {
       return { ok: false, error: `Cannot delete ${bridge.bridgeIface}: active jails are still attached.` };
+    }
+    if (this.state.liveFreeBsdHost) {
+      const delRes = deleteBridgeLive(bridge.bridgeIface);
+      if (!delRes.ok) {
+        return { ok: false, error: `ifconfig destroy failed: ${delRes.stderr || delRes.stdout}` };
+      }
     }
     this.state.bridges = this.state.bridges.filter((b) => b.id !== id);
     this.addLog('NOTICE', 'PF LOG', `vnet: destroyed bridge ${bridge.bridgeIface} (${bridge.name})`);
@@ -2529,6 +2654,12 @@ ${safeId} {
       compression,
       recordsize,
     };
+    if (this.state.liveFreeBsdHost) {
+      const zfsRes = createZfsVolumeLive(ds);
+      if (!zfsRes.ok) {
+        return { ok: false, error: `zfs create failed: ${zfsRes.stderr || zfsRes.stdout}` };
+      }
+    }
     this.state.datasets.unshift(ds);
     this.addLog(
       'ZFS SCRUB',
@@ -2547,6 +2678,12 @@ ${safeId} {
     if (inUse) {
       return { ok: false, error: `Dataset ${datasetName} is currently mounted by an active jail.` };
     }
+    if (this.state.liveFreeBsdHost) {
+      const zfsRes = deleteZfsVolumeLive(datasetName);
+      if (!zfsRes.ok) {
+        return { ok: false, error: `zfs destroy failed: ${zfsRes.stderr || zfsRes.stdout}` };
+      }
+    }
     this.state.datasets = this.state.datasets.filter((d) => d.name !== datasetName);
     this.addLog('NOTICE', 'DAEMONS', `zfs: destroyed dataset ${datasetName}`);
     this.materializeAllArtifacts();
@@ -2554,9 +2691,15 @@ ${safeId} {
     return { ok: true };
   }
 
-  public snapshotVolume(datasetName: string): { ok: boolean; snapshotName: string } {
+  public snapshotVolume(datasetName: string): { ok: boolean; snapshotName: string; error?: string } {
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const snap = `${datasetName}@manual-${stamp}`;
+    if (this.state.liveFreeBsdHost) {
+      const zfsRes = snapshotZfsLive(snap);
+      if (!zfsRes.ok) {
+        return { ok: false, snapshotName: snap, error: `zfs snapshot failed: ${zfsRes.stderr || zfsRes.stdout}` };
+      }
+    }
     this.addLog('ZFS SCRUB', 'DAEMONS', `zfs: snapshot created ${snap}`);
     this.persist();
     return { ok: true, snapshotName: snap };
@@ -2602,10 +2745,17 @@ ${safeId} {
   }
 
   // PF Rules
-  public togglePfRule(id: string): { ok: boolean } {
+  public togglePfRule(id: string): { ok: boolean; error?: string } {
     const r = this.state.pfRules.find((x) => x.id === id);
     if (r) {
       r.enabled = !r.enabled;
+      if (this.state.liveFreeBsdHost) {
+        const pfRes = applyPfConfLive(this.buildMasterPfConf());
+        if (!pfRes.ok) {
+          r.enabled = !r.enabled;
+          return { ok: false, error: `pfctl reload failed: ${pfRes.stderr || pfRes.stdout}` };
+        }
+      }
       this.addLog('INFO', 'PF LOG', `pfctl: rule @${r.order} ${r.enabled ? 'enabled' : 'disabled'} & /etc/pf.conf reloaded`);
       this.materializeAllArtifacts();
       this.persist();
@@ -2657,6 +2807,13 @@ ${safeId} {
       hits: 0,
     };
     this.state.pfRules.push(rule);
+    if (this.state.liveFreeBsdHost) {
+      const pfRes = applyPfConfLive(this.buildMasterPfConf());
+      if (!pfRes.ok) {
+        this.state.pfRules = this.state.pfRules.filter((x) => x.id !== rule.id);
+        return { ok: false, error: `pfctl validation/reload failed: ${pfRes.stderr || pfRes.stdout}` };
+      }
+    }
     this.addLog('PF BLOCK', 'PF LOG', `pfctl: added rule @${rule.order} ${rule.action} on ${rule.iface} (${rule.comment})`);
     this.materializeAllArtifacts();
     this.persist();
@@ -2716,14 +2873,28 @@ ${safeId} {
     if (typeof patch.enabled === 'boolean') rule.enabled = patch.enabled;
 
     this.state.pfRules.sort((a, b) => a.order - b.order);
+    if (this.state.liveFreeBsdHost) {
+      const pfRes = applyPfConfLive(this.buildMasterPfConf());
+      if (!pfRes.ok) {
+        return { ok: false, error: `pfctl validation/reload failed: ${pfRes.stderr || pfRes.stdout}` };
+      }
+    }
     this.addLog('INFO', 'PF LOG', `pfctl: updated rule @${rule.order} (${rule.action} on ${rule.iface}) & reloaded /etc/pf.conf`);
     this.materializeAllArtifacts();
     this.persist();
     return { ok: true, rule };
   }
 
-  public deletePfRule(id: string): { ok: boolean } {
+  public deletePfRule(id: string): { ok: boolean; error?: string } {
+    const prev = [...this.state.pfRules];
     this.state.pfRules = this.state.pfRules.filter((r) => r.id !== id);
+    if (this.state.liveFreeBsdHost) {
+      const pfRes = applyPfConfLive(this.buildMasterPfConf());
+      if (!pfRes.ok) {
+        this.state.pfRules = prev;
+        return { ok: false, error: `pfctl reload failed: ${pfRes.stderr || pfRes.stdout}` };
+      }
+    }
     this.addLog('NOTICE', 'PF LOG', `pfctl: deleted rule ${id} and reloaded /etc/pf.conf`);
     this.materializeAllArtifacts();
     this.persist();
@@ -2818,6 +2989,13 @@ ${safeId} {
       createdAt: isoUtc(),
     };
 
+    if (this.state.liveFreeBsdHost) {
+      const res = applyDomainVhostLive(record, this.buildNginxDomainConf(record));
+      if (!res.ok) {
+        return { ok: false, error: `nginx vhost reload failed: ${res.stderr || res.stdout}` };
+      }
+    }
+
     this.state.domains.unshift(record);
     this.addLog(
       'INFO',
@@ -2884,6 +3062,13 @@ ${safeId} {
     }
     if (typeof patch.enabled === 'boolean') rec.enabled = patch.enabled;
 
+    if (this.state.liveFreeBsdHost) {
+      const res = applyDomainVhostLive(rec, this.buildNginxDomainConf(rec));
+      if (!res.ok) {
+        return { ok: false, error: `nginx reload failed: ${res.stderr || res.stdout}` };
+      }
+    }
+
     this.addLog('INFO', 'DAEMONS', `nginx-pm: updated ${rec.domain} -> ${rec.targetJailName}:${rec.upstreamPort}`);
     this.materializeAllArtifacts();
     this.persist();
@@ -2916,6 +3101,12 @@ ${safeId} {
   public daemonAction(id: string, action: string): { ok: boolean; message: string } {
     const d = this.state.daemons.find((x) => x.id === id);
     if (!d) return { ok: false, message: 'Daemon not found' };
+    if (this.state.liveFreeBsdHost) {
+      const liveRes = daemonActionLive(d.id, action);
+      this.addLog(liveRes.ok ? 'NOTICE' : 'PF BLOCK', 'DAEMONS', liveRes.message);
+      this.persist();
+      return liveRes;
+    }
     const verb = action === 'test' ? 'configtest' : action;
     const msg = `rc.subr: service ${d.id} ${verb} -> OK (${d.name} ${d.version})`;
     this.addLog('NOTICE', 'DAEMONS', msg);
@@ -2924,6 +3115,12 @@ ${safeId} {
   }
 
   public checkAllDaemons(): { ok: boolean; message: string } {
+    if (this.state.liveFreeBsdHost) {
+      const liveRes = checkAllDaemonsLive(this.state.daemons);
+      this.addLog(liveRes.ok ? 'INFO' : 'PF BLOCK', 'DAEMONS', liveRes.message);
+      this.persist();
+      return liveRes;
+    }
     const runningJails = this.state.jails.filter((j) => j.state === 'Running').length;
     const msg = `rc.subr: verified ${this.state.daemons.length} host daemons and ${runningJails} jailed rc.d services — all nominal`;
     this.addLog('INFO', 'DAEMONS', msg);
@@ -2984,8 +3181,14 @@ ${safeId} {
   }
 
   // Sessions, Users & Settings
-  public killSession(id: string): { ok: boolean } {
+  public killSession(id: string): { ok: boolean; error?: string } {
     const s = this.state.sessions.find((x) => x.id === id);
+    if (s && this.state.liveFreeBsdHost) {
+      const res = killSessionLive(s.tty);
+      if (!res.ok) {
+        return { ok: false, error: `pkill failed on ${s.tty}: ${res.stderr || res.stdout}` };
+      }
+    }
     this.state.sessions = this.state.sessions.filter((x) => x.id !== id);
     if (s) {
       this.addLog('PF BLOCK', 'DAEMONS', `pkill: terminated ${s.tty} session for ${s.user} (${s.fromIp})`);
