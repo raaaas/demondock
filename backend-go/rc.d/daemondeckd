@@ -18,15 +18,28 @@ rcvar="${name}_enable"
 load_rc_config $name
 
 : ${daemondeckd_enable:="NO"}
+: ${daemondeckd_bind_host:="127.0.0.1"}
 : ${daemondeckd_port:="3000"}
 : ${daemondeckd_data_dir:="/var/db/daemondeck"}
 : ${daemondeckd_dist_dir:="/usr/local/share/daemondeck/dist"}
 : ${daemondeckd_live_exec:="true"}
+: ${daemondeckd_env_file:="/usr/local/etc/daemondeck.env"}
 
 pidfile="/var/run/${name}.pid"
 daemondeckd_bin="/usr/local/sbin/${name}"
 required_files="${daemondeckd_bin}"
+
+start_precmd="${name}_prestart"
+daemondeckd_prestart() {
+	if [ -f "${daemondeckd_env_file}" ]; then
+		set -a
+		# shellcheck disable=SC1090
+		. "${daemondeckd_env_file}"
+		set +a
+	fi
+}
+
 command="/usr/sbin/daemon"
-command_args="-f -r -R 3 -P ${pidfile} -t ${name} -o /var/log/${name}.log -- /usr/bin/env PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} DIST_DIR=${daemondeckd_dist_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} ${daemondeckd_bin}"
+command_args="-f -r -R 3 -P ${pidfile} -t ${name} -o /var/log/${name}.log -- /usr/bin/env BIND_HOST=${daemondeckd_bind_host} PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} DIST_DIR=${daemondeckd_dist_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} ${daemondeckd_bin}"
 
 run_rc_command "$1"

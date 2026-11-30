@@ -531,7 +531,7 @@ volumes:
   assert.ok(api.pkgInstalls.includes('node20'));
   assert.match(api.jailConf, /commerce-db commerce-db\.commerce-stack\.internal/);
   assert.match(api.rcScript, /# REQUIRE: NETWORKING LOGIN commerce_db/);
-  assert.match(res.zfsProvisionScript, /cp -R \.\/dist/);
+  assert.match(res.zfsProvisionScript, /cp -R -- '\.\/dist'/);
   assert.match(res.zfsProvisionScript, /npm ci --omit=dev/);
   assert.match(res.combinedPfRules, /block out quick on bridge\d+ from .* to ! /);
   assert.match(res.combinedPfRules, /rdr pass on \$ext_if proto tcp to \(\$ext_if\) port 8085 -> .* port 8080/);

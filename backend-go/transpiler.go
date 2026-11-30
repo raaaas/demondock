@@ -37,6 +37,8 @@ var (
 	reBuildkitFlags    = regexp.MustCompile(`^(?i)(?:--[a-z0-9-]+=[^\s]+\s+)+`)
 	reApkAdd           = regexp.MustCompile(`(?i)apk\s+(?:--no-cache\s+)?add\s+(?:--no-cache\s+|--virtual\s+\S+\s+)*([^;&|]+)`)
 	reAptInstall       = regexp.MustCompile(`(?i)apt(?:-get)?\s+install\s+(?:-y\s+|--yes\s+|--no-install-recommends\s+|-qq\s+)*([^;&|]+)`)
+	reSensitiveEnvKey  = regexp.MustCompile(`(?i)(?:SECRET|TOKEN|PASS|PWD|API_KEY|PRIVATE_KEY|AUTH|CREDENTIAL|DATABASE_URL|DSN|COOKIE_KEY)`)
+	reSafePkgToken     = regexp.MustCompile(`^[A-Za-z0-9._+@/-]{1,96}$`)
 )
 
 var linuxToFreeBSDPkg = map[string]string{
@@ -99,14 +101,19 @@ func SanitizeHostname(raw string) string {
 func sanitizeMountPath(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {
-		if r == '\r' || r == '\n' || r == '\t' || r == ' ' || r < 0x20 || r == 0x7f {
-			continue
+		if (r >= 'A' && r <= 'Z') ||
+			(r >= 'a' && r <= 'z') ||
+			(r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '/' || r == '@' || r == ':' || r == '+' || r == '-' {
+			b.WriteRune(r)
 		}
-		b.WriteRune(r)
 	}
 	cleaned := b.String()
 	for strings.Contains(cleaned, "..") {
 		cleaned = strings.ReplaceAll(cleaned, "..", "")
+	}
+	for strings.Contains(cleaned, "//") {
+		cleaned = strings.ReplaceAll(cleaned, "//", "/")
 	}
 	if cleaned == "" {
 		return "/app"
@@ -115,6 +122,107 @@ func sanitizeMountPath(raw string) string {
 		return "/" + cleaned
 	}
 	return cleaned
+}
+
+func shellSingleQuoteGo(val string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ", "\x00", " ").Replace(val)
+	return "'" + strings.ReplaceAll(cleaned, "'", `'\''`) + "'"
+}
+
+func isSensitiveEnvKeyGo(key string) bool {
+	return reSensitiveEnvKey.MatchString(key)
+}
+
+func buildServiceEnvFileGo(env map[string]string) string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if reEnvKey.MatchString(k) && isSensitiveEnvKeyGo(k) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	lines := []string{
+		"# Restricted service secrets (install with chmod 0600, root-only)",
+	}
+	for _, k := range keys {
+		lines = append(lines, fmt.Sprintf(`export %s="%s"`, k, escapeShellDoubleQuote(env[k])))
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func sanitizeCopyTokenGo(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'A' && r <= 'Z') ||
+			(r >= 'a' && r <= 'z') ||
+			(r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '/' || r == '-' || r == '+' || r == '*' || r == '@' || r == ':' {
+			b.WriteRune(r)
+		}
+	}
+	cleaned := b.String()
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "")
+	}
+	if cleaned == "" {
+		return "."
+	}
+	return cleaned
+}
+
+func sanitizeCopyUrlGo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "https://") && !strings.HasPrefix(trimmed, "http://") {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || r == '\'' || r == '"' || r == '`' || r == '$' || r == ';' || r == '|' || r == '&' || r == '\n' || r == '\r' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func sanitizePkgTokenGo(raw string) string {
+	t := strings.TrimSpace(raw)
+	if reSafePkgToken.MatchString(t) {
+		return t
+	}
+	return ""
+}
+
+func DetectSourceModeGo(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "dockerfile"
+	}
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		upper := strings.ToUpper(t)
+		if strings.HasPrefix(upper, "FROM ") || strings.HasPrefix(upper, "ARG ") {
+			return "dockerfile"
+		}
+		break
+	}
+	hasStages := regexp.MustCompile(`(?m)^\s*stages\s*:`).MatchString(trimmed)
+	hasFromKey := regexp.MustCompile(`(?m)^\s*from\s*:\s*\S+`).MatchString(trimmed)
+	hasServices := regexp.MustCompile(`(?m)^services\s*:`).MatchString(trimmed)
+	if hasStages || hasFromKey {
+		return "dockerfile-yaml"
+	}
+	if hasServices {
+		return "compose"
+	}
+	return "dockerfile"
 }
 
 func sanitizePosixUser(raw string) string {
@@ -534,10 +642,15 @@ func buildRcScript(svc TranspiledServiceSpec) string {
 	}
 
 	var envLines []string
+	hasSensitiveEnv := false
 	keys := make([]string, 0, len(svc.Env))
 	for k := range svc.Env {
 		if reEnvKey.MatchString(k) {
-			keys = append(keys, k)
+			if isSensitiveEnvKeyGo(k) {
+				hasSensitiveEnv = true
+			} else {
+				keys = append(keys, k)
+			}
 		}
 	}
 	sort.Strings(keys)
@@ -545,8 +658,20 @@ func buildRcScript(svc TranspiledServiceSpec) string {
 		envLines = append(envLines, fmt.Sprintf(`export %s="%s"`, k, escapeShellDoubleQuote(svc.Env[k])))
 	}
 	envBlock := ""
-	if len(envLines) > 0 {
-		envBlock = "\n# OCI ENV variables\n" + strings.Join(envLines, "\n") + "\n"
+	if len(envLines) > 0 || hasSensitiveEnv {
+		envBlock = "\n# OCI ENV variables\n"
+		if len(envLines) > 0 {
+			envBlock += strings.Join(envLines, "\n") + "\n"
+		}
+		if hasSensitiveEnv {
+			envBlock += fmt.Sprintf(`# Sensitive credentials are loaded from 0600 root-only env file
+if [ -r "/usr/local/etc/daemondeck/env/%s.env" ]; then
+  set -a
+  . "/usr/local/etc/daemondeck/env/%s.env"
+  set +a
+fi
+`, svc.RcServiceName, svc.RcServiceName)
+		}
 	}
 
 	safeUser := sanitizePosixUser(svc.User)
@@ -742,6 +867,67 @@ func buildNetworkBootstrapScript(bridges []VnetBridge) string {
 	}
 	for _, b := range bridges {
 		lines = append(lines, fmt.Sprintf(`ifconfig %s >/dev/null 2>&1 || ifconfig %s create inet %s/24 mtu %d description "%s" up`, b.BridgeIface, b.BridgeIface, b.Gateway, b.MTU, escapeShellDoubleQuote(b.Name)))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildZfsProvisionScriptGo(datasets []ZfsDataset, services []TranspiledServiceSpec, zpool string) string {
+	lines := []string{"#!/bin/sh", "set -eu"}
+	for _, d := range datasets {
+		lines = append(lines, fmt.Sprintf("zfs list %s >/dev/null 2>&1 || zfs create -p -o compression=%s -o recordsize=%s -o quota=%dG %s", d.Name, d.Compression, d.Recordsize, d.QuotaGB, d.Name))
+	}
+	for _, svc := range services {
+		jailRoot := fmt.Sprintf("/%s/jails/%s/root", zpool, svc.ServiceName)
+		safeWorkdir := sanitizeMountPath(svc.Workdir)
+		safeUser := sanitizePosixUser(svc.User)
+		if len(svc.PkgInstalls) > 0 {
+			safePkgs := make([]string, 0, len(svc.PkgInstalls))
+			for _, p := range svc.PkgInstalls {
+				if tok := sanitizePkgTokenGo(p); tok != "" {
+					safePkgs = append(safePkgs, shellSingleQuoteGo(tok))
+				}
+			}
+			if len(safePkgs) > 0 {
+				lines = append(lines, fmt.Sprintf("pkg -j %s install -y %s", svc.JailName, strings.Join(safePkgs, " ")))
+			}
+		}
+		if safeUser != "" && safeUser != "root" && safeUser != "0" {
+			lines = append(lines, fmt.Sprintf("pw -R %s usershow %s >/dev/null 2>&1 || pw -R %s useradd %s -m -s /bin/sh", shellSingleQuoteGo(jailRoot), shellSingleQuoteGo(safeUser), shellSingleQuoteGo(jailRoot), shellSingleQuoteGo(safeUser)))
+		}
+		for _, cp := range svc.CopyDirectives {
+			destPath := sanitizeMountPath(cp.Dest)
+			if cp.Dest == "." || cp.Dest == "./" || !strings.HasPrefix(cp.Dest, "/") {
+				trimmedDest := strings.TrimPrefix(strings.TrimPrefix(cp.Dest, "./"), ".")
+				if trimmedDest == "" {
+					destPath = safeWorkdir
+				} else {
+					destPath = sanitizeMountPath(safeWorkdir + "/" + trimmedDest)
+				}
+			}
+			fullDest := jailRoot + destPath
+			lines = append(lines, fmt.Sprintf("mkdir -p %s", shellSingleQuoteGo(fullDest)))
+			if cp.FromStage != "" {
+				safeStage := SanitizeHostname(cp.FromStage)
+				safeSrc := sanitizeCopyTokenGo(cp.Src)
+				lines = append(lines, fmt.Sprintf("# Multi-stage COPY --from=%s", safeStage))
+				lines = append(lines, fmt.Sprintf("cp -R -- %s %s", shellSingleQuoteGo(fmt.Sprintf("/%s/staging/%s/%s", zpool, safeStage, strings.TrimPrefix(safeSrc, "/"))), shellSingleQuoteGo(fullDest)))
+			} else if strings.HasPrefix(cp.Src, "http://") || strings.HasPrefix(cp.Src, "https://") {
+				safeURL := sanitizeCopyUrlGo(cp.Src)
+				if safeURL != "" {
+					lines = append(lines, fmt.Sprintf("fetch -o %s %s", shellSingleQuoteGo(fullDest), shellSingleQuoteGo(safeURL)))
+				}
+			} else {
+				safeSrc := sanitizeCopyTokenGo(cp.Src)
+				lines = append(lines, fmt.Sprintf("cp -R -- %s %s", shellSingleQuoteGo(safeSrc), shellSingleQuoteGo(fullDest)))
+			}
+		}
+		for _, rc := range svc.RunCommands {
+			if strings.TrimSpace(rc) == "" {
+				continue
+			}
+			inner := fmt.Sprintf("cd %s && %s", shellSingleQuoteGo(safeWorkdir), rc)
+			lines = append(lines, fmt.Sprintf("jexec %s /bin/sh -c %s", svc.JailName, shellSingleQuoteGo(inner)))
+		}
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1133,11 +1319,6 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 		}
 	}
 
-	zfsLines := []string{"#!/bin/sh", "set -eu"}
-	for _, d := range datasets {
-		zfsLines = append(zfsLines, fmt.Sprintf("zfs create -p -o compression=%s -o recordsize=%s -o quota=%dG %s", d.Compression, d.Recordsize, d.QuotaGB, d.Name))
-	}
-
 	res.OK = true
 	res.StackName = serviceSlug
 	res.Services = []TranspiledServiceSpec{svc}
@@ -1147,7 +1328,7 @@ func TranspileDockerfile(source string, opts TranspileOptions) TranspileResult {
 	res.CombinedRcScripts = svc.RcScript
 	res.CombinedFstab = svc.FstabConf
 	res.CombinedPfRules = strings.Join(append([]string{"# PF NAT & RDR Rules", "nat on $ext_if from 10.240.0.0/24 to any -> ($ext_if)"}, pfLines...), "\n")
-	res.ZfsProvisionScript = strings.Join(zfsLines, "\n")
+	res.ZfsProvisionScript = buildZfsProvisionScriptGo(datasets, res.Services, zpool)
 	res.NetworkBootstrapScript = buildNetworkBootstrapScript(res.Networks)
 	return res
 }
@@ -1828,11 +2009,6 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 	pfLines = append(pfLines, rdrPfLines...)
 	pfLines = append(pfLines, filterLines...)
 
-	zfsLines := []string{"#!/bin/sh", "set -eu"}
-	for _, d := range datasets {
-		zfsLines = append(zfsLines, fmt.Sprintf("zfs create -p -o compression=%s -o recordsize=%s -o quota=%dG %s", d.Compression, d.Recordsize, d.QuotaGB, d.Name))
-	}
-
 	res.OK = true
 	res.StackName = stackName
 	res.Networks = bridges
@@ -1841,7 +2017,158 @@ func TranspileComposeYAML(source string, opts TranspileOptions) TranspileResult 
 	res.CombinedRcScripts = strings.Join(rcScripts, "\n\n")
 	res.CombinedFstab = strings.Join(fstabs, "\n\n")
 	res.CombinedPfRules = strings.Join(pfLines, "\n")
-	res.ZfsProvisionScript = strings.Join(zfsLines, "\n")
+	res.ZfsProvisionScript = buildZfsProvisionScriptGo(datasets, res.Services, zpool)
 	res.NetworkBootstrapScript = buildNetworkBootstrapScript(bridges)
 	return res
 }
+
+// TranspileDockerfileYAML parses declarative docker-file.yaml (single-service or multi-service/stages)
+// and compiles it into native FreeBSD VNET Jail, ZFS, PF, and rc.d artifacts.
+func TranspileDockerfileYAML(source string, opts TranspileOptions) TranspileResult {
+	trimmed := strings.TrimSpace(source)
+	if trimmed == "" {
+		return TranspileResult{
+			OK:       false,
+			Mode:     "dockerfile-yaml",
+			Errors:   []string{"docker-file.yaml input is empty."},
+			Warnings: []string{},
+			Services: []TranspiledServiceSpec{},
+			Networks: []VnetBridge{},
+			Datasets: []ZfsDataset{},
+		}
+	}
+
+	// If multi-service YAML defines `services:`, normalize into Compose YAML (with image/from mapping)
+	// and transpile via TranspileComposeYAML while tagging mode="dockerfile-yaml".
+	if regexp.MustCompile(`(?m)^services\s*:`).MatchString(trimmed) {
+		normalized := regexp.MustCompile(`(?m)^(\s{4})from\s*:`).ReplaceAllString(trimmed, "${1}image:")
+		normalized = regexp.MustCompile(`(?m)^(\s{4})workdir\s*:`).ReplaceAllString(normalized, "${1}working_dir:")
+		normalized = regexp.MustCompile(`(?m)^(\s{4})cmd\s*:`).ReplaceAllString(normalized, "${1}command:")
+		normalized = regexp.MustCompile(`(?m)^(\s{4})env\s*:`).ReplaceAllString(normalized, "${1}environment:")
+		res := TranspileComposeYAML(normalized, opts)
+		res.Mode = "dockerfile-yaml"
+		return res
+	}
+
+	// Single-service docker-file.yaml (with optional stages:): synthesize Dockerfile instructions
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	var dfLines []string
+	var nameVal string
+	section := ""
+	for _, raw := range lines {
+		t := strings.TrimSpace(raw)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		ind := indentOf(raw)
+		if ind == 0 && strings.Contains(t, ":") {
+			kv := strings.SplitN(t, ":", 2)
+			k := strings.ToLower(strings.TrimSpace(kv[0]))
+			v := strings.Trim(stripYAMLInlineComment(kv[1]), `"'`)
+			section = k
+			switch k {
+			case "name":
+				if v != "" {
+					nameVal = v
+				}
+			case "from", "image":
+				if v != "" {
+					dfLines = append(dfLines, "FROM "+v)
+				}
+			case "workdir", "working_dir":
+				if v != "" {
+					dfLines = append(dfLines, "WORKDIR "+v)
+				}
+			case "user":
+				if v != "" {
+					dfLines = append(dfLines, "USER "+v)
+				}
+			case "cmd", "command":
+				if v != "" {
+					dfLines = append(dfLines, "CMD "+v)
+				}
+			case "entrypoint":
+				if v != "" {
+					dfLines = append(dfLines, "ENTRYPOINT "+v)
+				}
+			case "stop_signal", "stopsignal":
+				if v != "" {
+					dfLines = append(dfLines, "STOPSIGNAL "+v)
+				}
+			}
+			continue
+		}
+		if ind > 0 {
+			if strings.HasPrefix(t, "- ") {
+				item := strings.Trim(stripYAMLInlineComment(strings.TrimPrefix(t, "- ")), `"'`)
+				switch section {
+				case "packages":
+					if tok := sanitizePkgTokenGo(item); tok != "" {
+						dfLines = append(dfLines, "RUN apk add --no-cache "+tok)
+					}
+				case "run":
+					if item != "" {
+						dfLines = append(dfLines, "RUN "+item)
+					}
+				case "ports", "expose":
+					if item != "" {
+						dfLines = append(dfLines, "EXPOSE "+item)
+					}
+				case "volumes":
+					if item != "" {
+						dfLines = append(dfLines, "VOLUME "+item)
+					}
+				case "copy":
+					if item != "" {
+						dfLines = append(dfLines, "COPY "+item)
+					}
+				case "env", "environment":
+					if item != "" {
+						dfLines = append(dfLines, "ENV "+item)
+					}
+				}
+			} else if strings.Contains(t, ":") {
+				kv := strings.SplitN(t, ":", 2)
+				k := strings.TrimSpace(kv[0])
+				v := strings.Trim(stripYAMLInlineComment(kv[1]), `"'`)
+				switch section {
+				case "env", "environment":
+					if reEnvKey.MatchString(k) {
+						dfLines = append(dfLines, fmt.Sprintf("ENV %s=%s", k, v))
+					}
+				case "stages":
+					switch strings.ToLower(k) {
+					case "from", "image":
+						if v != "" {
+							dfLines = append(dfLines, "FROM "+v)
+						}
+					case "workdir":
+						if v != "" {
+							dfLines = append(dfLines, "WORKDIR "+v)
+						}
+					case "user":
+						if v != "" {
+							dfLines = append(dfLines, "USER "+v)
+						}
+					case "cmd", "command":
+						if v != "" {
+							dfLines = append(dfLines, "CMD "+v)
+						}
+					case "entrypoint":
+						if v != "" {
+							dfLines = append(dfLines, "ENTRYPOINT "+v)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if opts.DefaultJailName == "" && nameVal != "" {
+		opts.DefaultJailName = nameVal
+	}
+	res := TranspileDockerfile(strings.Join(dfLines, "\n"), opts)
+	res.Mode = "dockerfile-yaml"
+	return res
+}
+

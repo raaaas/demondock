@@ -80,7 +80,18 @@ cmd_apply_artifacts() {
     validate_and_reload_nginx
   fi
 
-  # 4. Validate and apply PF firewall ruleset (atomic dry-run check first)
+  # 4. Install isolated root-only service secret .env files (mode 600, reject symlinks)
+  if [ -d "${ARTIFACTS_DIR}/usr/local/etc/daemondeck/env" ] && [ ! -L "${ARTIFACTS_DIR}/usr/local/etc/daemondeck/env" ]; then
+    run_cmd mkdir -p /usr/local/etc/daemondeck/env
+    run_cmd chmod 700 /usr/local/etc/daemondeck/env
+    for f in "${ARTIFACTS_DIR}"/usr/local/etc/daemondeck/env/*.env; do
+      [ -e "$f" ] || continue
+      safe_install_file "$f" "/usr/local/etc/daemondeck/env/$(basename -- "$f")" 600
+    done
+    log_info "Synced /usr/local/etc/daemondeck/env/*.env (mode 0600)"
+  fi
+
+  # 5. Validate and apply PF firewall ruleset (atomic dry-run check first)
   if [ -e "${ARTIFACTS_DIR}/etc/pf.conf" ]; then
     [ ! -L "${ARTIFACTS_DIR}/etc/pf.conf" ] && [ -f "${ARTIFACTS_DIR}/etc/pf.conf" ] || die "Refusing symlinked pf.conf artifact"
     log_info "Validating candidate PF ruleset before installing /etc/pf.conf"

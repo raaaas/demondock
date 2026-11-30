@@ -212,7 +212,7 @@ volumes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	jails, stack, errs := store.DeployFromOCI("compose", compose, "fintech-core", "compose")
+	jails, stack, errs := store.DeployFromOCI("compose", compose, "fintech-core", "compose", DeployOptionsGo{})
 	if len(errs) > 0 {
 		t.Fatalf("deploy failed: %v", errs)
 	}
@@ -228,3 +228,76 @@ volumes:
 		t.Fatalf("expected generated pf.conf on disk with internal-only rule, err=%v", err)
 	}
 }
+
+func TestTranspileSecurityHardeningAndSecretIsolation(t *testing.T) {
+	df := `FROM node:20-alpine
+WORKDIR /app'; touch /tmp/PWNED; echo '
+ENV NODE_ENV=production
+ENV DATABASE_URL=postgres://admin:supersecret@db:5432/prod
+ENV API_SECRET_KEY=sk_live_999999
+COPY ./dist;rm -rf / ./out
+RUN npm run start`
+
+	res := TranspileDockerfile(df, TranspileOptions{DefaultJailName: "sec-test", Zpool: "zroot"})
+	if !res.OK || len(res.Services) != 1 {
+		t.Fatalf("expected valid transpile, got errors=%v", res.Errors)
+	}
+	svc := res.Services[0]
+	if strings.Contains(res.ZfsProvisionScript, "touch /tmp/PWNED") || strings.Contains(res.ZfsProvisionScript, ";rm") {
+		t.Fatalf("shell injection leaked into ZfsProvisionScript:\n%s", res.ZfsProvisionScript)
+	}
+	if strings.Contains(svc.RcScript, "supersecret") || strings.Contains(svc.RcScript, "sk_live_999999") {
+		t.Fatalf("sensitive ENV secrets leaked into rc.d script:\n%s", svc.RcScript)
+	}
+	if !strings.Contains(svc.RcScript, "/usr/local/etc/daemondeck/env/") {
+		t.Fatalf("expected rc.d script to source isolated 0600 env file:\n%s", svc.RcScript)
+	}
+	envFile := buildServiceEnvFileGo(svc.Env)
+	if !strings.Contains(envFile, "DATABASE_URL") || !strings.Contains(envFile, "API_SECRET_KEY") {
+		t.Fatalf("expected sensitive keys in isolated env file:\n%s", envFile)
+	}
+	if strings.Contains(envFile, "NODE_ENV") {
+		t.Fatalf("non-sensitive NODE_ENV should stay in rc.d, not secrets env file")
+	}
+}
+
+func TestGoAuthFailClosedSetupTokenAndRateLimit(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "daemondeck-go-auth-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	t.Setenv("DAEMONDECK_API_TOKEN", "")
+	t.Setenv("DAEMONDECK_ADMIN_PASSWORD", "")
+	t.Setenv("DAEMONDECK_SETUP_TOKEN", "setup-secret-123456")
+
+	mgr, err := NewGoAuthManager(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ValidateStartupAuth("0.0.0.0"); err == nil {
+		t.Fatalf("expected non-loopback startup without auth credentials to fail closed")
+	}
+	if err := mgr.ValidateStartupAuth("127.0.0.1"); err != nil {
+		t.Fatalf("expected loopback first-run startup with setup token to succeed, got %v", err)
+	}
+
+	code, _ := mgr.SetupFirstAdmin("admin", "StrongPass!2026", "wrong-token", "127.0.0.1")
+	if code != 403 {
+		t.Fatalf("expected 403 for invalid setup token, got %d", code)
+	}
+
+	code, payload := mgr.SetupFirstAdmin("admin", "StrongPass!2026", "setup-secret-123456", "127.0.0.1")
+	if code != 201 || payload["token"] == nil {
+		t.Fatalf("expected 201 with session token, got %d %#v", code, payload)
+	}
+
+	for i := 0; i < 6; i++ {
+		c, _ := mgr.Login("admin", "wrong-password-123", "10.0.0.99")
+		if i == 5 && c != 429 {
+			t.Fatalf("expected 429 rate-limit lockout on 6th failed attempt, got %d", c)
+		}
+	}
+}
+

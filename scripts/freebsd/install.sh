@@ -175,10 +175,10 @@ scrub in all
 nat on \$ext_if from 10.240.0.0/24 to any -> (\$ext_if)
 rdr-anchor "daemondeck/*"
 
-# Filtering
+# Filtering (panel binds 127.0.0.1:${DAEMONDECK_PORT} behind Nginx TLS on 443)
 block in log all
 pass out all keep state
-pass in quick on \$ext_if proto tcp to (\$ext_if) port { 22, 80, 443, ${DAEMONDECK_PORT} } keep state
+pass in quick on \$ext_if proto tcp to (\$ext_if) port { 22, 80, 443 } keep state
 pass in quick on bridge0 from 10.240.0.0/24 to any keep state
 # Isolate bridge1 internal tier from external egress and cross-bridge access
 block out quick on bridge1 from 10.240.10.0/24 to ! 10.240.10.0/24
@@ -249,13 +249,24 @@ name="daemondeckd"
 rcvar="${name}_enable"
 load_rc_config $name
 : ${daemondeckd_enable:="NO"}
+: ${daemondeckd_bind_host:="127.0.0.1"}
 : ${daemondeckd_port:="3000"}
 : ${daemondeckd_data_dir:="/var/db/daemondeck"}
+: ${daemondeckd_env_file:="/usr/local/etc/daemondeck.env"}
 : ${daemondeckd_live_exec:="true"}
+
+start_precmd="${name}_prestart"
+daemondeckd_prestart() {
+  if [ -r "${daemondeckd_env_file}" ]; then
+    set -a
+    . "${daemondeckd_env_file}"
+    set +a
+  fi
+}
 
 pidfile="/var/run/${name}.pid"
 command="/usr/sbin/daemon"
-command_args="-f -r -R 3 -P ${pidfile} -o /var/log/${name}.log -- /usr/bin/env NODE_ENV=production PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} /usr/local/bin/node /usr/local/share/daemondeck/app/server.ts"
+command_args="-f -r -R 3 -P ${pidfile} -o /var/log/${name}.log -- /usr/bin/env NODE_ENV=production BIND_HOST=${daemondeckd_bind_host} PORT=${daemondeckd_port} DATA_DIR=${daemondeckd_data_dir} FREEBSD_LIVE_EXEC=${daemondeckd_live_exec} /usr/local/bin/node /usr/local/share/daemondeck/app/server.ts"
 run_rc_command "$1"
 EOF
     chmod 755 /usr/local/etc/rc.d/daemondeckd
@@ -279,31 +290,57 @@ if [ -f "${SOURCE_DIR}/AGENT.md" ]; then
   run_cmd install -m 644 "${SOURCE_DIR}/AGENT.md" /usr/local/share/daemondeck/docs/AGENT.md
 fi
 
-# Write secure operator env file (mode 600, no hardcoded secrets)
+# Write secure operator env file (mode 600, cryptographically random per-install secrets)
 if [ ! -f "$DAEMONDECK_ENV_FILE" ]; then
   if [ "$DRY_RUN" = "1" ]; then
-    printf "[DRY-RUN] write %s (chmod 600)\n" "$DAEMONDECK_ENV_FILE"
+    printf "[DRY-RUN] generate random admin/API/session/setup secrets into %s (chmod 600)\n" "$DAEMONDECK_ENV_FILE"
   else
-    cat <<EOF > "$DAEMONDECK_ENV_FILE"
-# DaemonDeck FreeBSD Host Environment Configuration
+    gen_secret() {
+      if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$1"
+      else
+        LC_ALL=C tr -dc 'A-Fa-f0-9' < /dev/urandom | head -c "$(($1 * 2))"
+      fi
+    }
+    INIT_ADMIN_PASS="$(gen_secret 18)"
+    INIT_API_TOKEN="$(gen_secret 32)"
+    INIT_SESSION_SECRET="$(gen_secret 32)"
+    INIT_SETUP_TOKEN="$(gen_secret 24)"
+    (
+      umask 077
+      cat <<EOF > "$DAEMONDECK_ENV_FILE"
+# DaemonDeck FreeBSD Host Environment Configuration (root-only, mode 0600)
 ZPOOL="${ZPOOL}"
 EXT_IF="${EXT_IF}"
 FREEBSD_RELEASE="${FREEBSD_RELEASE}"
+BIND_HOST="127.0.0.1"
 DAEMONDECK_PORT="${DAEMONDECK_PORT}"
 DAEMONDECK_DATA_DIR="${DAEMONDECK_DATA_DIR}"
 DAEMONDECK_DIST_DIR="${DAEMONDECK_DIST_DIR}"
 FREEBSD_LIVE_EXEC="true"
+# Auto-generated per-host credentials (prevents unauthenticated first-run takeover)
+DAEMONDECK_ADMIN_USER="admin"
+DAEMONDECK_ADMIN_PASSWORD="${INIT_ADMIN_PASS}"
+DAEMONDECK_API_TOKEN="${INIT_API_TOKEN}"
+DAEMONDECK_SESSION_SECRET="${INIT_SESSION_SECRET}"
+DAEMONDECK_SETUP_TOKEN="${INIT_SETUP_TOKEN}"
+# Set TRUST_PROXY="loopback" only when Nginx TLS reverse proxy sits on 127.0.0.1
+# TRUST_PROXY="loopback"
 # Optional: set GEMINI_API_KEY in this root-only file (chmod 600) to enable the AI Assistant
 # GEMINI_API_KEY=""
 EOF
-    chmod 600 "$DAEMONDECK_ENV_FILE"
+      chmod 600 "$DAEMONDECK_ENV_FILE"
+    )
+    log_info "Generated unique host credentials in ${DAEMONDECK_ENV_FILE} (mode 0600, root-only)."
   fi
 fi
 
 run_cmd sysrc daemondeckd_enable="YES"
+run_cmd sysrc daemondeckd_bind_host="127.0.0.1"
 run_cmd sysrc daemondeckd_port="$DAEMONDECK_PORT"
 run_cmd sysrc daemondeckd_data_dir="$DAEMONDECK_DATA_DIR"
 run_cmd sysrc daemondeckd_dist_dir="$DAEMONDECK_DIST_DIR"
+run_cmd sysrc daemondeckd_env_file="$DAEMONDECK_ENV_FILE"
 run_cmd sysrc daemondeckd_live_exec="true"
 
 # 8. Start DaemonDeck and verify health
@@ -313,7 +350,8 @@ run_cmd service daemondeckd restart || run_cmd service daemondeckd start
 if [ "$DRY_RUN" = "0" ]; then
   sleep 2
   if check_panel_health; then
-    log_info "DaemonDeck is ONLINE at http://0.0.0.0:${DAEMONDECK_PORT}"
+    log_info "DaemonDeck is ONLINE at http://127.0.0.1:${DAEMONDECK_PORT} (place Nginx TLS in front for remote access)"
+    log_info "Retrieve your generated admin password & API token as root: grep DAEMONDECK_ ${DAEMONDECK_ENV_FILE}"
   else
     log_warn "daemondeckd started, but /api/health did not respond yet. Check /var/log/daemondeckd.log"
   fi

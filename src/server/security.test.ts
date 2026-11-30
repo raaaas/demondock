@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { DaemonDeckStore } from './store.ts';
 import {
+  buildCspHeader,
   PanelAuthManager,
+  resolveClientKey,
   sanitizeFilename,
   sanitizeSingleLine,
   stripPrototypeKeys,
@@ -16,28 +18,30 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('PanelAuthManager enforces one-time first-run claim, rate limiting, token verification, and revocation', () => {
+test('PanelAuthManager enforces one-time first-run claim, rate limiting, token verification, and revocation', async () => {
   const tmpDir = makeTempDir('daemondeck-auth-');
   const prevPass = process.env.DAEMONDECK_ADMIN_PASSWORD;
   const prevUser = process.env.DAEMONDECK_ADMIN_USER;
+  const prevSetup = process.env.DAEMONDECK_SETUP_TOKEN;
   delete process.env.DAEMONDECK_ADMIN_PASSWORD;
   delete process.env.DAEMONDECK_ADMIN_USER;
+  delete process.env.DAEMONDECK_SETUP_TOKEN;
 
   try {
     const auth = new PanelAuthManager(tmpDir);
     assert.equal(auth.isConfigured(), false);
 
     // Reject weak password & invalid username
-    const weak = auth.setupFirstAdmin('admin', 'short', '127.0.0.1');
+    const weak = await auth.setupFirstAdmin('admin', 'short', '127.0.0.1');
     assert.equal(weak.ok, false);
     if (!weak.ok) assert.equal(weak.status, 400);
 
-    const badUser = auth.setupFirstAdmin('bad;user', 'StrongPass123!', '127.0.0.1');
+    const badUser = await auth.setupFirstAdmin('bad;user', 'StrongPass123!', '127.0.0.1');
     assert.equal(badUser.ok, false);
     if (!badUser.ok) assert.equal(badUser.status, 400);
 
     // First valid claim succeeds and locks setup
-    const setup = auth.setupFirstAdmin('opsadmin', 'CorrectHorse42!', '127.0.0.1');
+    const setup = await auth.setupFirstAdmin('opsadmin', 'CorrectHorse42!', '127.0.0.1');
     assert.equal(setup.ok, true);
     assert.equal(auth.isConfigured(), true);
 
@@ -48,7 +52,7 @@ test('PanelAuthManager enforces one-time first-run claim, rate limiting, token v
     assert.ok(!rawCred.includes('CorrectHorse42!'), 'plaintext password must never be stored');
 
     // Second setup attempt must be rejected (409)
-    const replay = auth.setupFirstAdmin('attacker', 'AttackerPass99!', '10.0.0.9');
+    const replay = await auth.setupFirstAdmin('attacker', 'AttackerPass99!', '10.0.0.9');
     assert.equal(replay.ok, false);
     if (!replay.ok) assert.equal(replay.status, 409);
 
@@ -69,32 +73,34 @@ test('PanelAuthManager enforces one-time first-run claim, rate limiting, token v
 
     // Brute-force rate limit triggers 429 after 8 failed attempts from same IP
     for (let i = 0; i < 8; i++) {
-      const fail = auth.login('opsadmin', `wrong-pass-${i}`, '192.0.2.55');
+      const fail = await auth.login('opsadmin', `wrong-pass-${i}`, '192.0.2.55');
       assert.equal(fail.ok, false);
       if (!fail.ok) assert.equal(fail.status, 401);
     }
-    const locked = auth.login('opsadmin', 'CorrectHorse42!', '192.0.2.55');
+    const locked = await auth.login('opsadmin', 'CorrectHorse42!', '192.0.2.55');
     assert.equal(locked.ok, false);
     if (!locked.ok) assert.equal(locked.status, 429);
 
     // Legitimate IP still logs in cleanly
-    const goodLogin = auth.login('opsadmin', 'CorrectHorse42!', '198.51.100.10');
+    const goodLogin = await auth.login('opsadmin', 'CorrectHorse42!', '198.51.100.10');
     assert.equal(goodLogin.ok, true);
 
     // Environment override takes precedence and disables setup
     process.env.DAEMONDECK_ADMIN_USER = 'envroot';
     process.env.DAEMONDECK_ADMIN_PASSWORD = 'EnvOverrideSecret!99';
     assert.equal(auth.isEnvOverrideActive(), true);
-    const setupBlocked = auth.setupFirstAdmin('other', 'AnotherPass123!', '198.51.100.11');
+    const setupBlocked = await auth.setupFirstAdmin('other', 'AnotherPass123!', '198.51.100.11');
     assert.equal(setupBlocked.ok, false);
     if (!setupBlocked.ok) assert.equal(setupBlocked.status, 403);
-    assert.equal(auth.login('opsadmin', 'CorrectHorse42!', '198.51.100.12').ok, false);
-    assert.equal(auth.login('envroot', 'EnvOverrideSecret!99', '198.51.100.12').ok, true);
+    assert.equal((await auth.login('opsadmin', 'CorrectHorse42!', '198.51.100.12')).ok, false);
+    assert.equal((await auth.login('envroot', 'EnvOverrideSecret!99', '198.51.100.12')).ok, true);
   } finally {
     if (prevPass === undefined) delete process.env.DAEMONDECK_ADMIN_PASSWORD;
     else process.env.DAEMONDECK_ADMIN_PASSWORD = prevPass;
     if (prevUser === undefined) delete process.env.DAEMONDECK_ADMIN_USER;
     else process.env.DAEMONDECK_ADMIN_USER = prevUser;
+    if (prevSetup === undefined) delete process.env.DAEMONDECK_SETUP_TOKEN;
+    else process.env.DAEMONDECK_SETUP_TOKEN = prevSetup;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -332,3 +338,75 @@ test('Artifact reader blocks path traversal and symlink escapes; filename saniti
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Finding 2 & 3 & 5: setup token gating, untrusted XFF immunity, CSP, session persistence, and 0700/0600 artifacts', async () => {
+  const tmpDir = makeTempDir('daemondeck-sec-v2-');
+  const prevSetup = process.env.DAEMONDECK_SETUP_TOKEN;
+  const prevSecret = process.env.DAEMONDECK_SESSION_SECRET;
+  const prevPass = process.env.DAEMONDECK_ADMIN_PASSWORD;
+  delete process.env.DAEMONDECK_ADMIN_PASSWORD;
+  process.env.DAEMONDECK_SETUP_TOKEN = 'bootstrap-token-987654';
+  process.env.DAEMONDECK_SESSION_SECRET = '0123456789abcdef0123456789abcdef0123456789abcdef';
+
+  try {
+    // Finding 2: untrusted X-Forwarded-For is ignored when trustProxy=false
+    const spoofedReq = {
+      ip: '1.2.3.4',
+      socket: { remoteAddress: '203.0.113.77' },
+      headers: { 'x-forwarded-for': '9.9.9.9, 8.8.8.8' },
+    };
+    assert.equal(resolveClientKey(spoofedReq, false), '203.0.113.77');
+    assert.equal(resolveClientKey(spoofedReq, true), '1.2.3.4');
+
+    // Finding 3: setup token blocks unauthorized first-run claim
+    const auth1 = new PanelAuthManager(tmpDir);
+    assert.equal(auth1.isSetupTokenRequired(), true);
+    const denied = await auth1.setupFirstAdmin('admin', 'SuperStrongPass!2026', '127.0.0.1', 'wrong-token');
+    assert.equal(denied.ok, false);
+    if (!denied.ok) assert.equal(denied.status, 403);
+
+    const allowed = await auth1.setupFirstAdmin('admin', 'SuperStrongPass!2026', '127.0.0.1', 'bootstrap-token-987654');
+    assert.equal(allowed.ok, true);
+
+    // Finding 5: persistent sessions survive PanelAuthManager restart when DAEMONDECK_SESSION_SECRET is set
+    const sessFile = path.join(tmpDir, 'sessions.json');
+    assert.equal(fs.existsSync(sessFile), true);
+    assert.equal(fs.statSync(sessFile).mode & 0o777, 0o600);
+    if (allowed.ok) {
+      const auth2 = new PanelAuthManager(tmpDir);
+      const verified = auth2.verifyBearerToken(`Bearer ${allowed.token}`);
+      assert.equal(verified.valid, true, 'session token should survive restart with persistent DAEMONDECK_SESSION_SECRET');
+    }
+
+    // CSP header enforcement
+    assert.ok(buildCspHeader(true).includes("frame-ancestors 'none'"));
+    assert.ok(buildCspHeader(false).includes("default-src 'self'"));
+
+    // DD-07: artifact directory 0700 + sensitive artifact 0600 + isolated secret env file
+    const store = new DaemonDeckStore(tmpDir);
+    const deploy = store.deployFromOci(
+      'dockerfile',
+      'FROM node:20-alpine\nENV NODE_ENV=prod\nENV DB_PASSWORD=ultraSecret99\nCMD ["node","app.js"]',
+      'env-sec-app',
+      'dockerfile'
+    );
+    assert.equal(deploy.ok, true);
+    const artDir = path.join(tmpDir, 'freebsd-artifacts');
+    assert.equal(fs.statSync(artDir).mode & 0o777, 0o700, 'freebsd-artifacts must be mode 0700');
+
+    const envFilePath = path.join(artDir, 'usr', 'local', 'etc', 'daemondeck', 'env', 'env_sec_app_svc.env');
+    assert.equal(fs.existsSync(envFilePath), true, 'sensitive ENV must be written to isolated .env artifact');
+    assert.equal(fs.statSync(envFilePath).mode & 0o777, 0o600, 'isolated .env file must be mode 0600');
+    const rcArt = store.readArtifact('usr/local/etc/rc.d/env_sec_app_svc');
+    assert.ok(!rcArt.content.includes('ultraSecret99'), 'secret must not leak into rc.d artifact');
+  } finally {
+    if (prevSetup === undefined) delete process.env.DAEMONDECK_SETUP_TOKEN;
+    else process.env.DAEMONDECK_SETUP_TOKEN = prevSetup;
+    if (prevSecret === undefined) delete process.env.DAEMONDECK_SESSION_SECRET;
+    else process.env.DAEMONDECK_SESSION_SECRET = prevSecret;
+    if (prevPass === undefined) delete process.env.DAEMONDECK_ADMIN_PASSWORD;
+    else process.env.DAEMONDECK_ADMIN_PASSWORD = prevPass;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
