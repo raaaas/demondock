@@ -2294,16 +2294,16 @@ appRoot.addEventListener('submit', async (e) => {
                 });
 
         // Capture API settlement immediately so unhandled rejection never occurs while stepping UI
-        let settledOk = false;
-        let settledRes: Awaited<typeof apiPromise> | null = null;
-        let settledErr: string | null = null;
-        const trackedPromise = apiPromise.then(
-          (res) => {
-            settledOk = true;
-            settledRes = res;
-          },
-          (err) => {
-            settledErr = err instanceof Error ? err.message : 'Provisioning request failed.';
+        type SettledDeploy =
+          | { ok: true; res: Awaited<typeof apiPromise> }
+          | { ok: false; err: string };
+        let settledEarlyErr: string | null = null;
+        const trackedPromise: Promise<SettledDeploy> = apiPromise.then(
+          (res): SettledDeploy => ({ ok: true, res }),
+          (err): SettledDeploy => {
+            const msg = err instanceof Error ? err.message : 'Provisioning request failed.';
+            settledEarlyErr = msg;
+            return { ok: false, err: msg };
           }
         );
 
@@ -2316,26 +2316,27 @@ appRoot.addEventListener('submit', async (e) => {
 
         for (let stepIdx = 1; stepIdx <= 4; stepIdx += 1) {
           await sleep(270);
-          if (settledErr) break;
+          if (settledEarlyErr) break;
           if (!ui.deployProgress || !ui.addJailModalOpen) break;
           ui.deployProgress = advanceDeployStep(ui.deployProgress, stepIdx, stageLogs[stepIdx - 1]);
           renderOverlaysOnly();
         }
 
-        await trackedPromise;
+        const settled = await trackedPromise;
 
-        if (settledErr || !settledOk || !settledRes) {
+        if (!settled.ok) {
           if (ui.deployProgress) {
             ui.deployProgress = failDeployProgress(
               ui.deployProgress,
-              settledErr || 'Provisioning failed on FreeBSD host.'
+              settled.err || 'Provisioning failed on FreeBSD host.'
             );
             renderOverlaysOnly();
           }
-          showToast(settledErr || 'Failed to deploy jailed system.', 'err');
+          showToast(settled.err || 'Failed to deploy jailed system.', 'err');
           break;
         }
 
+        const settledRes = settled.res;
         if (settledRes.state) ui.backend = settledRes.state;
         const createdJails = extractCreatedJails(settledRes, prevJids);
         const primaryJail = createdJails[0] || ui.backend?.jails[0] || null;

@@ -379,17 +379,17 @@ test('Finding 2 & 3 & 5: setup token gating, untrusted XFF immunity, CSP, sessio
     }
 
     // CSP header enforcement
-    assert.ok(buildCspHeader(true).includes("frame-ancestors 'none'"));
-    assert.ok(buildCspHeader(false).includes("default-src 'self'"));
+    assert.ok(buildCspHeader({ freeBsdHost: true }).includes("frame-ancestors 'none'"));
+    assert.ok(buildCspHeader({ freeBsdHost: false }).includes("default-src 'self'"));
 
     // DD-07: artifact directory 0700 + sensitive artifact 0600 + isolated secret env file
     const store = new DaemonDeckStore(tmpDir);
-    const deploy = store.deployFromOci(
-      'dockerfile',
-      'FROM node:20-alpine\nENV NODE_ENV=prod\nENV DB_PASSWORD=ultraSecret99\nCMD ["node","app.js"]',
-      'env-sec-app',
-      'dockerfile'
-    );
+    const deploy = store.deployFromOci({
+      mode: 'dockerfile',
+      source: 'FROM node:20-alpine\nENV NODE_ENV=prod\nENV DB_PASSWORD=ultraSecret99\nCMD ["node","app.js"]',
+      stackName: 'env-sec-app',
+      sourceType: 'dockerfile',
+    });
     assert.equal(deploy.ok, true);
     const artDir = path.join(tmpDir, 'freebsd-artifacts');
     assert.equal(fs.statSync(artDir).mode & 0o777, 0o700, 'freebsd-artifacts must be mode 0700');

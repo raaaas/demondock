@@ -506,7 +506,7 @@ function escapeShellSingleQuoteContent(val: unknown): string {
     .replace(/['"`$\\]/g, '');
 }
 
-function shellSingleQuote(val: unknown): string {
+export function shellSingleQuote(val: unknown): string {
   // eslint-disable-next-line no-control-regex
   const clean = String(val ?? '').replace(/[\r\n\x00]/g, ' ');
   return `'${clean.replace(/'/g, `'\\''`)}'`;
@@ -519,11 +519,14 @@ export function isSensitiveEnvKey(key: string): boolean {
 }
 
 export function buildServiceEnvFile(env: Record<string, string>): string {
+  const secretEntries = Object.entries(env || {}).filter(
+    ([k]) => /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && isSensitiveEnvKey(k)
+  );
+  if (secretEntries.length === 0) return '';
   const lines = [
     '# Mode 0600 — Managed by DaemonDeck (isolated from world-readable rc.d scripts)',
   ];
-  for (const [k, v] of Object.entries(env || {})) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k)) continue;
+  for (const [k, v] of secretEntries) {
     lines.push(`export ${k}="${escapeShellDoubleQuote(v)}"`);
   }
   return lines.join('\n') + '\n';
@@ -1669,7 +1672,7 @@ function buildZfsProvisionScript(
           : `${jailRoot}${workBase}/`;
       const destDir = destPath.endsWith('/') ? destPath : destPath.slice(0, destPath.lastIndexOf('/')) || jailRoot;
       if (cp.fromStage) {
-        const safeFrom = escapeShellSingleQuoteContent(cp.fromStage);
+        const safeFrom = sanitizeHostname(cp.fromStage);
         lines.push(`# COPY --from=${safeFrom} ${escapeShellSingleQuoteContent(cp.src)} -> ${escapeShellSingleQuoteContent(cp.dest)}`);
       }
       if (/^https?:\/\//i.test(cp.src)) {
@@ -2522,8 +2525,13 @@ function transpileYamlStackDocument(
       2048
     );
 
-    const workdir = svcDef.working_dir || svcDef.workdir || dfSvc?.workdir || '/app';
-    const user = svcDef.user ? String(svcDef.user).split(':')[0] : dfSvc?.user || 'root';
+    const workdir = sanitizeMountPath(
+      svcDef.working_dir || svcDef.workdir || dfSvc?.workdir || '/app',
+      '/app'
+    );
+    const user = sanitizePosixUser(
+      svcDef.user ? String(svcDef.user).split(':')[0] : dfSvc?.user || 'root'
+    );
     const entrypoint = svcDef.entrypoint ? parseCommandValue(svcDef.entrypoint) : '';
     const cmdText = svcDef.command
       ? parseCommandValue(svcDef.command)
